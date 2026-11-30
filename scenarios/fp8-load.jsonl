@@ -1,0 +1,6 @@
+# Loading a pre-quantized fine-grained FP8 checkpoint (quantizer, weight conversions, per-key renames in
+# core_model_loading): the metric is `load` (startup_load_time_s) and `load rss`, not e2e. Run with
+#   MODEL=Qwen/Qwen3-1.7B-FP8 SCENARIOS=scenarios/fp8-load.jsonl BENCH_ARGS="-w 1 -i 3 -b 1 -s 128 -n 16" tperf ab <PR>
+# On the A10G (sm_86 < 8.9) the quantizer dequantizes to bf16 while loading, so this times the FP8 load path, not
+# FP8 kernels: decode runs in bf16 and its numbers are a control.
+{"attn_implementation": "sdpa"}
