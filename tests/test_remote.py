@@ -65,3 +65,9 @@ def test_bench_on_another_box(monkeypatch):
     monkeypatch.setattr(bench, "request", lambda path, body=None, token=None: calls.append(body) or {"url": "/x"})
     assert bench.main(["123", "--box", "small", "--no-wait"]) == 0
     assert calls == [{"pr": 123, "box": "small"}]
+    calls.clear()
+    assert bench.main(["124", "--load", "--compile", "--no-wait"]) == 0
+    assert calls == [{"pr": 124, "compile": True, "load": True}]
+    step = {"model": "m", "scenario": "from_pretrained", "metric": "load", "change": 1.5, "ci": [0.5, 2.5],
+            "verdict": "REGRESSION"}  # fmt: skip
+    assert bench.line(step) == "  m · from_pretrained: load +1.50% [+0.50, +2.50] → REGRESSION"

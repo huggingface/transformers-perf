@@ -1,3 +1,4 @@
+import os
 from datetime import UTC, datetime
 
 import pytest
@@ -133,6 +134,45 @@ def test_pr_bench_runs_tperf_ab_per_model_and_reports_its_verdicts(tmp_path, mon
     assert result["state"] == "done" and result["page"] == "/benchmarks/pr-123"
     assert result["ab_ids"] == ["20261125-pr123"]
     assert "MODEL" not in os.environ
+
+
+def test_a_from_pretrained_scenario_reports_its_load_time(tmp_path, monkeypatch):
+    from tperf.ab import compare
+    from tperf.common import record
+
+    load = {"model": "Qwen/Qwen3-1.7B-FP8", "label": "from_pretrained · FP8 checkpoint", "metric": "load",
+            "scenario": {"attn_implementation": "sdpa"}, "bench_args": "-w 1 -i 3 -b 1 -s 128 -n 16"}  # fmt: skip
+    posted = fake_api(monkeypatch, {**PR_JOB, "scenarios": [load]})
+    out = tmp_path / "ab-20261130-pr123"
+    (out / "round1-base").mkdir(parents=True)
+    (out / "round1-base" / "manifest.json").write_text("{}")
+    bench_args = []
+    monkeypatch.setattr(worker, "ab_pr", lambda pr, rounds: bench_args.append(os.environ["BENCH_ARGS"]) or str(out))
+    side = {"attn_implementation": "sdpa", "commit_id": "c" * 40}
+    metrics = [
+        {"name": "e2e", "column": "e2e_ms_median", "change_pct": 0.1, "ci": [-1.0, 1.2], "base": 900.0,
+         "head": 901.0, "verdict": "inconclusive"},
+        {"name": "load", "column": "startup_load_time_s", "change_pct": 12.0, "ci": [9.0, 15.0], "base": 2.0,
+         "head": 2.24, "verdict": "REGRESSION"},
+    ]  # fmt: skip
+    entries = [{"pairs": [(1, {"base": side, "head": side})], "rounds": 6, "metrics": metrics}]
+    monkeypatch.setattr(record, "scenario_rows", lambda d: [{"row": 1}])
+    monkeypatch.setattr(compare, "analyze", lambda rows: {"scenarios": entries})
+    monkeypatch.delenv("GPUS", raising=False)
+    assert worker.poll_once() is True
+    os.environ.pop("GPUS")
+    assert bench_args == ["-w 1 -i 3 -b 1 -s 128 -n 16"]
+    step = next(b["step"] for _, b in posted if b["kind"] == "step")
+    assert step["metric"] == "load" and step["verdict"] == "REGRESSION" and step["change"] == 12.0
+    assert step["base_s"] == 2.0 and step["head_s"] == 2.24 and "base_ms" not in step
+
+
+def test_a_result_columns_unit():
+    assert worker.unit("e2e_ms_median") == "ms"
+    assert worker.unit("startup_load_time_s") == "s"
+    assert worker.unit("startup_load_host_peak_rss_mb") == "mb"
+    assert worker.unit("tokens_per_s_median") == "s"  # a rate: callers compare on e2e/load, never this
+    assert worker.unit("") == "value"
 
 
 def test_a_pr_bench_tells_compiled_from_uncompiled_scenarios():

@@ -181,7 +181,8 @@ def ab_pr(pr: int, rounds: int) -> str:
 def run_pr(job: dict) -> None:
     """A PR bench: `tperf ab <pr>` (head against its merge base with main, GPUs swapped each round), once per model
     with its daily scenarios, published to the dataset like any `tperf ab`, so /benchmarks/pr-<n> shows the full
-    report. One step per scenario: its e2e change, CI and `tperf ab compare`'s verdict, the same as that page."""
+    report. One step per scenario: its change on the scenario's metric (its "metric", else the job's: e2e; the
+    from_pretrained scenarios compare `load`), CI and `tperf ab compare`'s verdict, the same as that page."""
     from pathlib import Path
 
     from tperf.ab.compare import analyze
@@ -203,10 +204,11 @@ def run_pr(job: dict) -> None:
             ab_ids.append(Path(out_dir).name.removeprefix("ab-"))
         entries = analyze(rows)["scenarios"] if rows else []
         for sc in scs:
-            step = {"model": model, "scenario": sc["label"]}
+            step = {"model": model, "scenario": sc["label"], "metric": sc.get("metric") or metric}
             entry = next((e for e in entries if e["pairs"] and same_scenario(e["pairs"][0][1]["base"], sc["scenario"])),
                          None)  # fmt: skip
-            m = next((m for m in entry["metrics"] if m["name"] == metric), None) if entry else None
+            name = sc.get("metric") or metric
+            m = next((m for m in entry["metrics"] if m["name"] == name), None) if entry else None
             if m is None:
                 step.update(change=None, ci=None, verdict="failed to run")
             else:
@@ -214,13 +216,20 @@ def run_pr(job: dict) -> None:
                 base_row, head_row = entry["pairs"][0][1]["base"], entry["pairs"][0][1]["head"]
                 commits = {"base": base_row.get("commit_id"), "head": head_row.get("commit_id")}
                 step.update(change=round(m["change_pct"], 2), ci=[round(c, 2) for c in m["ci"]],
-                            verdict=m["verdict"], base_ms=m["base"], head_ms=m["head"], rounds=entry["rounds"],
-                            **commits)  # fmt: skip
+                            verdict=m["verdict"], rounds=entry["rounds"], **commits)  # fmt: skip
+                u = unit(m.get("column", ""))
+                step.update({f"base_{u}": m["base"], f"head_{u}": m["head"]})
             report(job_id, {"kind": "step", "step": step})
     result = {"state": "done" if measured else "failed", "page": f"/benchmarks/pr-{pr}", "ab_ids": ab_ids, **commits}
     if not measured:
         result["reason"] = "no scenario ran (see the worker log)"
     report(job_id, {"kind": "done", "result": result})
+
+
+def unit(column: str) -> str:
+    """A result column's unit, for a step's base_<unit> / head_<unit>: e2e_ms_median -> ms, startup_load_time_s -> s."""
+    parts = column.removesuffix("_median").split("_")
+    return parts[-1] if len(parts) > 1 and parts[-1] in ("ms", "s", "mb") else "value"
 
 
 def same_scenario(row: dict, config: dict) -> bool:
