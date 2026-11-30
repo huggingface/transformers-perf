@@ -25,6 +25,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from tperf.ab.compare import analyze
+from tperf.common.record import series_key
 
 
 HERE = Path(__file__).resolve().parent  # template.html
@@ -125,6 +126,8 @@ def scenario_label(row: dict) -> str:
         parts.append("kernels")
     if row.get("continuous_batching"):
         parts.append("continuous batching")
+    if row.get("tp"):
+        parts.append("tensor parallel")
     shape = f"b{row['batch_size']} · {row['sequence_length']}+{row['num_tokens_to_generate']} tokens"
     return " + ".join(parts) + " · " + shape
 
@@ -173,7 +176,8 @@ def main_series(rows: list[dict]) -> list[dict]:
     daily = [r for r in rows if (r.get("label") or "").startswith("daily-") and r.get("source") == "main"]
     by_series: dict[str, list[dict]] = defaultdict(list)
     for r in daily:
-        by_series[r["series_key"]].append(r)
+        # TP rows published before series_key told them apart carry their one-GPU twin's key
+        by_series[series_key(r) if r.get("tp") else r["series_key"]].append(r)
     series = []
     for key, srows in by_series.items():
         groups: dict[str, list[dict]] = defaultdict(list)

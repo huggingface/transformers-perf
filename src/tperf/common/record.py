@@ -257,8 +257,12 @@ def flat_probe(probe: dict) -> dict:
 
 def series_key(row: dict) -> str:
     """Series of comparable measurements: same workload on the same hardware and clocks. Software versions (commit,
-    torch, driver) are what the dashboard tracks within a series."""
+    torch, driver) are what the dashboard tracks within a series. Tensor parallel rows get their own series: the harness
+    names a scenario before `--enable-tp` sets its plan, so a TP run carries the same `..._no_tp` name as the one-GPU
+    run of that scenario (one-GPU keys are unchanged)."""
     key = [row[k] for k in ("model_id", "scenario", "instance_type", "gpu_name", "sm_clock_mhz")]
+    if row.get("tp"):
+        key.append("tp")
     return hashlib.sha256(json.dumps(key).encode()).hexdigest()[:16]
 
 

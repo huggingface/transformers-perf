@@ -63,3 +63,31 @@ def test_the_daily_serve_suite_names_a_scenario_that_exists(monkeypatch):
              if line.startswith("{")]  # fmt: skip
     for gpu, model, name in daily.SERVE_SUITES.values():
         assert name in names and gpu not in {g for g, *_ in daily.SUITES.values()} - {"4"}
+
+
+def generate_row(label: str, tp: bool, day: str, e2e: float) -> dict:
+    from tperf.common.record import series_key
+
+    row = ROW | {"label": label, "source": "main", "group_id": f"{day}-{label}", "started_at": f"{day}T03:00:00",
+                 "success": True, "commit_id": "c" * 40, "model_id": "meta-llama/Llama-2-7b-hf",
+                 "attn_implementation": "sdpa", "tp": tp, "gpu_name": "NVIDIA A10G", "gpu_index": 2 if tp else 0,
+                 "instance_type": "g5.12xlarge", "sm_clock_mhz": 1500, "batch_size": 1, "sequence_length": 128,
+                 "num_tokens_to_generate": 64, "e2e_ms_median": e2e,
+                 "scenario": "w5_i10-unmonitored-b1_s128_n64-sdpa-uncompiled-unkernelized-generate-no_tp"}  # fmt: skip
+    # As published before TP had its own key: the TP run carries its one-GPU twin's
+    row["series_key"] = series_key(row | {"tp": False})
+    return row
+
+
+def test_a_tp_run_is_its_own_series_even_with_the_one_gpu_scenario_name():
+    from tperf.common.record import series_key
+    from tperf.dashboard.build import main_series
+
+    one = generate_row("daily-llama2-7b", False, "2026-11-30", 2257.0)
+    tp = generate_row("daily-llama2-7b-tp2", True, "2026-11-30", 2840.0)
+    assert series_key(tp) != series_key(one) == one["series_key"]  # one-GPU keys did not move
+    series = {s["suite"]: s for s in main_series([one, tp])}
+    assert series["llama2-7b"]["points"][0]["values"]["e2e"][0] == 2257.0
+    assert series["llama2-7b-tp2"]["points"][0]["values"]["e2e"][0] == 2840.0
+    assert "tensor parallel" in series["llama2-7b-tp2"]["scenario"]
+    assert "tensor parallel" not in series["llama2-7b"]["scenario"]
