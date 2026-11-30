@@ -104,8 +104,33 @@ def side_cpus(gpus: list[str], node_of: dict[str, int], count: int) -> dict[str,
     return {gpus[0]: ",".join(both[:count]), gpus[1]: ",".join(both[count:])}
 
 
+def side_path(*parts: str) -> str:
+    """A side's PYTHONPATH from its parts, skipping empty ones (no kernels directory when the venv's will do)."""
+    return ":".join(p for p in parts if p)
+
+
+def kernels_dir(ab: str, side: str) -> str:
+    """The `kernels` this side's transformers accepts, when the venv's is out of its range: a directory to put on
+    PYTHONPATH before site-packages ("" otherwise). Without it, a checkout from before the venv's `kernels` loses
+    every Hub kernel (flash_attention_2 falls back to sdpa, FP8 cannot load), see tperf.common.kernels_pin."""
+    return ssh_out(cmd([*remote_module(PY, "common.kernels_pin", f"{ab}/src"), f"{ab}/{side}"])).strip()
+
+
 def profile_sides(
-    ab, ab_id, model, bench_args, scenarios, gpus, node_of, ncores, head_src, publish_repo, out, shas, serve_args=None
+    ab,
+    ab_id,
+    model,
+    bench_args,
+    scenarios,
+    gpus,
+    node_of,
+    ncores,
+    head_src,
+    publish_repo,
+    out,
+    shas,
+    serve_args=None,
+    kernels_dirs=None,
 ) -> None:
     """One memory and time profile per side, both at once (one per GPU), then fetched and published. Informative:
     a failure is reported and changes nothing else. With serve_args (SERVE), each side's serve conversation again
@@ -117,7 +142,8 @@ def profile_sides(
         node = node_of[group]
         src = f"{ab}/src" if side == "base" else f"{ab}/{head_src}"
         d = f"{ab}/profile-{side}"
-        env = {**HF_ENV, "HF_HUB_OFFLINE": 1, "PYTHONPATH": f"{src}:{ab}/{side}/src", "CUDA_VISIBLE_DEVICES": group,
+        env = {**HF_ENV, "HF_HUB_OFFLINE": 1, "PYTHONPATH": side_path(src, (kernels_dirs or {}).get(side, ""),
+               f"{ab}/{side}/src"), "CUDA_VISIBLE_DEVICES": group,
                "OMP_NUM_THREADS": ncores}  # fmt: skip
         pin = ["numactl", f"--physcpubind={cpus[group]}", f"--membind={node}"]
         if serve_args is None:
@@ -293,12 +319,17 @@ def main(argv: list[str] | None = None) -> None:
         elif scenarios:
             scp_to([scenarios], f"{ab}/scenarios.jsonl")
             scen_arg = ["--config-file", f"{ab}/scenarios.jsonl"]
+        kernels_dirs = {side: kernels_dir(ab, side) for side in ("base", "head")}
+        for side, kdir in kernels_dirs.items():
+            if kdir:
+                log(f"{side}: its transformers asks for another `kernels` than the venv's, using {kdir}")
         for side in ("base", "head"):
             check = (
                 f"import transformers, sys; f = transformers.__file__; "
                 f"sys.exit(0 if f.startswith({f'{ab}/{side}/'!r}) else f'{side} imports transformers from {{f}}')"
             )
-            ssh(f"cd /tmp && {cmd([*env_args({'PYTHONPATH': f'{ab}/{side}/src'}), PY, '-c', check])}")
+            path = side_path(kernels_dirs[side], f"{ab}/{side}/src")
+            ssh(f"cd /tmp && {cmd([*env_args({'PYTHONPATH': path}), PY, '-c', check])}")
         log(f"Pre-downloading {model} (not timed)")
         download_model(model)
 
@@ -313,6 +344,7 @@ def main(argv: list[str] | None = None) -> None:
             f"bench_args={bench_args} scenarios={serve_scenarios if serve else scenarios or 'level 1'} "
             f"harness={version} "
             f"harness_patches={names(harness_patches)}",
+            f"kernels base={kernels_dirs['base'] or 'venv'} head={kernels_dirs['head'] or 'venv'}",
         ]
         (out / "ab.txt").write_text("\n".join(lines) + "\n")
         if scenarios:
@@ -335,7 +367,7 @@ def main(argv: list[str] | None = None) -> None:
             cc = f"/mnt/cache/compile-cache/{ab_id}-r{rnd}-{side}"
             env = {
                 **HF_ENV,
-                "PYTHONPATH": f"{src}:{ab}/{side}/src",
+                "PYTHONPATH": side_path(src, kernels_dirs[side], f"{ab}/{side}/src"),
                 "TRANSFORMERS_DIR": f"{ab}/{side}",
                 "BENCH_SOURCE": "main" if side == "base" else "pr",
                 "BENCH_PR": pr_num,
@@ -414,7 +446,7 @@ def main(argv: list[str] | None = None) -> None:
                               *serve_extra]  # fmt: skip
             shas = {"base": base_sha, "head": head_sha}
             profile_sides(ab, ab_id, model, bench_args, scenarios, gpus, node_of, ncores, head_src, publish_repo, out,
-                          shas, serve_args)  # fmt: skip
+                          shas, serve_args, kernels_dirs)  # fmt: skip
 
     # A regression must not stop publishing: keep the verdict for the exit status
     compare = run_module("ab.compare", out, stdout=subprocess.PIPE, text=True)
