@@ -148,6 +148,22 @@ def profile_sides(
                 print(f"warning: publishing the {side} profile failed", file=sys.stderr)
 
 
+def pr_info(pr: str) -> dict:
+    """The PR's state from the public GitHub API: no `gh` needed, so it also runs on a bench host (the bisect worker's
+    PR benches). GH_TOKEN or GITHUB_TOKEN, when set, lifts the 60 requests/hour anonymous limit."""
+    import urllib.request
+
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "transformers-perf"}
+    if token := os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN"):
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(f"https://api.github.com/repos/huggingface/transformers/pulls/{pr}", headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.load(r)
+    except OSError as e:  # HTTPError (404, rate limit) and network errors
+        die(f"cannot read PR #{pr} from the GitHub API: {e}")
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("pr", help="PR number, or `main`")
@@ -215,20 +231,17 @@ def main(argv: list[str] | None = None) -> None:
         if head_patches:
             name = os.path.basename(head_patches[0]).removesuffix(".patch")
     else:
-        info = json.loads(subprocess.run(
-            ["gh", "pr", "view", pr, "-R", "huggingface/transformers", "--json", "state,mergeCommit,headRefOid"],
-            check=True, capture_output=True, text=True,
-        ).stdout)  # fmt: skip
-        if info["state"] == "MERGED":
+        info = pr_info(pr)
+        if info["merged"]:
             # Merged PR: the commit it landed as on main, against main right before it (its first parent)
-            head_sha = info["mergeCommit"]["oid"]
+            head_sha = info["merge_commit_sha"]
             log(f"Fetching main (PR #{pr} was merged as {head_sha[:10]})")
             ssh(
                 f"{cmd([*git, 'fetch', '-q', REPO_URL, '+main:refs/ab/main'])} && {cmd([*git, 'cat-file', '-e', head_sha])}"
             )
             base_sha = ssh_out([*git, "rev-parse", base or f"{head_sha}^1"])
         else:
-            head_sha = info["headRefOid"]
+            head_sha = info["head"]["sha"]
             log(f"Fetching main and PR #{pr} ({head_sha})")
             fetch = [*git, "fetch", "-q", REPO_URL, "+main:refs/ab/main", f"+pull/{pr}/head:refs/ab/pr{pr}"]
             ssh(f"{cmd(fetch)} && {cmd([*git, 'cat-file', '-e', head_sha])}")
