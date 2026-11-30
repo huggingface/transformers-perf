@@ -8,6 +8,7 @@ Installs into /opt/bench:
   venv/          Python venv with PyTorch (cuBLAS GEMM throughput)
   transformers/  transformers at TF_COMMIT (the harness comes with the tperf package: tperf deploy)
   tbv2-venv/     Python venv for harness: same torch pin, transformers editable install
+  proc-deps/     torchvision and Pillow for the processors suite (pip --target, put on its PYTHONPATH only)
 All versions are pinned so baselines stay comparable. Idempotent.
 """
 
@@ -24,6 +25,7 @@ NVBANDWIDTH_TAG = "v0.10.0"
 TORCH_VERSION = "2.15.0"
 TF_COMMIT = os.environ.get("TF_COMMIT") or "41f9d3992023970fb5a463e70d56232506c80fbc"  # transformers main, 2026-11-13
 KERNELS_VERSION = "0.19.1"
+TORCHVISION_VERSION = "0.29.2"  # the release paired with TORCH_VERSION
 CUDA_PKG = "cuda-toolkit-13-1"
 PREFIX = Path("/opt/bench")
 OWNER = os.environ.get("SUDO_USER") or "ubuntu"
@@ -151,6 +153,16 @@ def main() -> None:
     if not succeeds(tbv2_py, "-c", kernels_ok):
         log(f"Installing kernels {KERNELS_VERSION}")
         pipv(f"kernels=={KERNELS_VERSION}")
+    # The processors suite's torchvision and Pillow: a --target directory on its PYTHONPATH only (tperf.daily.main,
+    # tperf.processors.run), so the GPU suites' venv stays without them. --no-deps: torch comes from the venv.
+    proc = PREFIX / "proc-deps"
+    proc_ok = (f"import sys; sys.path.insert(0, '{proc}'); import PIL, importlib.metadata as m; "
+               f"sys.exit(m.version('torchvision') != '{TORCHVISION_VERSION}')")  # fmt: skip
+    if not succeeds(tbv2_py, "-c", proc_ok):
+        log(f"Installing torchvision {TORCHVISION_VERSION} and Pillow into {proc}")
+        shutil.rmtree(proc, ignore_errors=True)
+        as_owner(PREFIX / "tbv2-venv/bin/pip", "install", "-q", "--no-deps", "--target", proc,
+                 f"torchvision=={TORCHVISION_VERSION}", "pillow")  # fmt: skip
 
     log("Versions:")
     print(f"   nvbandwidth: {NVBANDWIDTH_TAG}", flush=True)
@@ -159,6 +171,8 @@ def main() -> None:
     run(tbv2_py, "-c", "import torch, transformers; print('   harness env: torch', torch.__version__, "
                        f"'transformers', transformers.__version__, '@ {TF_COMMIT}')")  # fmt: skip
     run(tbv2_py, "-c", "import importlib.metadata as m; print('   kernels:', m.version('kernels'))")
+    run(tbv2_py, "-c", f"import sys; sys.path.insert(0, '{proc}'); import torchvision, PIL; "
+                       "print('   proc-deps: torchvision', torchvision.__version__, 'Pillow', PIL.__version__)")  # fmt: skip
 
 
 if __name__ == "__main__":
