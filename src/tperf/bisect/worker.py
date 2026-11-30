@@ -204,8 +204,8 @@ def run_pr(job: dict) -> None:
         entries = analyze(rows)["scenarios"] if rows else []
         for sc in scs:
             step = {"model": model, "scenario": sc["label"]}
-            entry = next((e for e in entries if e["pairs"] and e["pairs"][0][1]["base"].get("attn_implementation")
-                          == sc["scenario"].get("attn_implementation")), None)  # fmt: skip
+            entry = next((e for e in entries if e["pairs"] and same_scenario(e["pairs"][0][1]["base"], sc["scenario"])),
+                         None)  # fmt: skip
             m = next((m for m in entry["metrics"] if m["name"] == metric), None) if entry else None
             if m is None:
                 step.update(change=None, ci=None, verdict="failed to run")
@@ -221,6 +221,23 @@ def run_pr(job: dict) -> None:
     if not measured:
         result["reason"] = "no scenario ran (see the worker log)"
     report(job_id, {"kind": "done", "result": result})
+
+
+def same_scenario(row: dict, config: dict) -> bool:
+    """Whether a result row ran this harness config: the attention, compiled or not (and the compile mode when the
+    config names one), continuous batching, kernelize. A PR bench runs compiled and uncompiled scenarios of the same
+    attention side by side, so the attention alone does not tell them apart."""
+    if row.get("attn_implementation") != config.get("attn_implementation"):
+        return False
+    if "compile_kwargs" in config:
+        mode = (config["compile_kwargs"] or {}).get("mode")
+        if row.get("compile_mode") is None or (mode is not None and row["compile_mode"] != mode):
+            return False
+    elif row.get("compile_mode") is not None:
+        return False
+    return bool(row.get("continuous_batching")) == bool(config.get("continuous_batching")) and bool(
+        row.get("kernelize")
+    ) == bool(config.get("kernelize"))
 
 
 class scenario_env:

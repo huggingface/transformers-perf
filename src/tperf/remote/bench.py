@@ -1,12 +1,13 @@
 """Benchmark a transformers PR against main on the bench host, from anywhere: tperf bench <PR>.
 
-Usage: tperf bench <PR> [--box NAME] [--no-wait]
+Usage: tperf bench <PR> [--box NAME] [--compile] [--no-wait]
 
 Queues a PR bench on the dashboard (sign in first: tperf auth login). The bench host's worker runs `tperf ab` of the
 PR's head against its merge-base with main on the daily scenarios, one at a time; this command prints each scenario's
 result as it lands and the results page when the bench ends. --no-wait prints the page and returns at once.
---box runs it on another bench box than the default (the dashboard's Bench queue lists them). The run is posted in
-#transformers-benchmark too.
+--box runs it on another bench box than the default (the dashboard's Bench queue lists them). --compile adds the box's
+compiled daily scenarios (torch.compile, CUDA graphs) to the uncompiled ones: a change to a compiled-only path shows
+nowhere else. The run is posted in #transformers-benchmark too.
 """
 
 import argparse
@@ -30,13 +31,17 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("pr", type=int, help="transformers PR number")
     parser.add_argument("--box", default="", help="bench box name (default: the dashboard's default box)")
+    parser.add_argument("--compile", action="store_true", help="also run the compiled daily scenarios")
     parser.add_argument("--no-wait", action="store_true", help="queue it and print the results page")
     args = parser.parse_args(argv)
     try:
         token = access_token()
-        job = request(
-            "/benchmarks/pr-bench", body={"pr": args.pr, **({"box": args.box} if args.box else {})}, token=token
-        )
+        body = {
+            "pr": args.pr,
+            **({"box": args.box} if args.box else {}),
+            **({"compile": True} if args.compile else {}),
+        }
+        job = request("/benchmarks/pr-bench", body=body, token=token)
     except DashboardError as e:
         hints = {"pr_already_queued": "this PR already has a bench queued or running",
                  "bisect_queue_full": "the bench queue is full (3 jobs): try again later",

@@ -135,6 +135,21 @@ def test_pr_bench_runs_tperf_ab_per_model_and_reports_its_verdicts(tmp_path, mon
     assert "MODEL" not in os.environ
 
 
+def test_a_pr_bench_tells_compiled_from_uncompiled_scenarios():
+    eager = {"attn_implementation": "sdpa", "compile_mode": None, "kernelize": False, "continuous_batching": False}
+    compiled = {**eager, "compile_mode": "reduce-overhead"}
+    assert worker.same_scenario(eager, {"attn_implementation": "sdpa"})
+    assert not worker.same_scenario(compiled, {"attn_implementation": "sdpa"})
+    assert worker.same_scenario(
+        compiled, {"attn_implementation": "sdpa", "compile_kwargs": {"mode": "reduce-overhead"}}
+    )
+    assert worker.same_scenario(compiled, {"attn_implementation": "sdpa", "compile_kwargs": {}})
+    assert not worker.same_scenario(compiled, {"attn_implementation": "sdpa", "compile_kwargs": {"mode": "default"}})
+    assert not worker.same_scenario(eager, {"attn_implementation": "sdpa", "compile_kwargs": {}})
+    assert not worker.same_scenario({**eager, "continuous_batching": True}, {"attn_implementation": "sdpa"})
+    assert not worker.same_scenario(eager, {"attn_implementation": "flash_attention_2"})
+
+
 def test_daily_due_once_a_day_after_its_time_and_not_on_a_fresh_install(tmp_path, monkeypatch):
     state = tmp_path / "daily-last"
     monkeypatch.setenv("DAILY_STATE", str(state))
