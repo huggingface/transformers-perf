@@ -89,7 +89,10 @@ class Server:
 
     def start(self, timeout: float) -> float:
         """Start and wait for /health; returns the seconds it took (imports and loading the model)."""
-        env = {**os.environ, "HF_HUB_OFFLINE": os.environ.get("HF_HUB_OFFLINE", "1")}
+        # No hub kernels, like the harness's unkernelized scenarios: since huggingface/transformers#47773 the server
+        # loads with kernels on by default, and offline it fails on the first kernel not already in the cache.
+        env = {**os.environ, "HF_HUB_OFFLINE": os.environ.get("HF_HUB_OFFLINE", "1"),
+               "USE_HUB_KERNELS": os.environ.get("USE_HUB_KERNELS", "0")}  # fmt: skip
         self.log = open(self.log_path, "w")  # noqa: SIM115 (closed in stop)
         t0 = time.perf_counter()
         self.proc = subprocess.Popen(self.command, stdout=self.log, stderr=subprocess.STDOUT, env=env,
