@@ -15,6 +15,7 @@ from pathlib import Path
 FILES = [
     *("report.html", "host-flamegraph.html", "profile.json", "gpu_summary.json", "host_summary.json"),
     *("host.memray.bin", "gpu_snapshot.pickle.gz", "python_summary.json", "python.folded", "time.html"),
+    *("device_trace.json.gz", "device_trace_host.json.gz"),
 ]
 
 

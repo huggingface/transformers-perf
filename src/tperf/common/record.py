@@ -200,6 +200,7 @@ MEMORY_COLUMNS = (
     *("load_file_read_mb", "load_device_allocated_mb", "weights_mb", "weights_buffers_mb", "weights_dtypes"),
     *(f"{phase}_{column}" for phase in MEMORY_PHASES for column in MEMORY_PHASE_COLUMNS),
     *("generate_host_peak_rss_mb", "process_gpu_mb", "non_torch_gpu_mb"),
+    "host_syncs_per_token",  # one untimed generation in sync debug mode (tperf.memory.device)
 )
 STARTUP_COLUMNS = [
     "startup_load_time_s",

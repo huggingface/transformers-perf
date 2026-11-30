@@ -11,6 +11,9 @@ the last generation:
 - python pass: no recorder inside, py-spy samples the process from outside (tperf.common.pystacks) -> python.folded,
   python_summary.json: where the time goes, by function and area of code, per phase. Each phase runs in its own
   function (_tperf_phase_*), so samples are attributed by their stack, with no clock to line up
+- device pass (CUDA only): does the GPU wait for Python? host syncs per token with their call sites, the GPU's idle
+  share, and the host functions running while it idles (tperf.memory.device) -> profile.json's "device",
+  device_trace.json.gz, device_trace_host.json.gz (Perfetto, chrome://tracing)
 Each pass also reads counters at every phase boundary (tperf.harness.framework.memory_metrics) -> profile.json.
 
 and then writes report.html (tperf.memory.report). Recording slows every allocation down: the timings of the GPU and
@@ -40,7 +43,7 @@ def _tperf_phase_marker(index: int, device: str) -> None:
     torch.empty((index + 1) * MARKER_UNIT, dtype=torch.uint8, device=device)
 
 
-PASSES = ("gpu", "host", "python")  # each pass is its own process: one recorder never measures the other
+PASSES = ("gpu", "host", "python", "device")  # each pass is its own process: one recorder never measures the other
 
 # The python pass's phases: each runs in its own function, so a py-spy sample belongs to the phase on its stack
 PHASE_FUNCTIONS = {
@@ -88,6 +91,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         default=10,
         help="generations after the first one in the python pass (default 10: enough samples)",
     )
+    p.add_argument("--no-device", action="store_true", help="skip the device pass (host syncs, GPU idle time)")
     p.add_argument("--python-rate", type=int, default=200, help="py-spy samples per second (default 200)")
     p.add_argument("--python-native", action="store_true", help="py-spy with native (C/C++) frames: slower sampling")
     p.add_argument("--memray-all", action="store_true", help="keep every host allocation (large file; temporal views)")
@@ -114,7 +118,11 @@ def main(argv: list[str] | None = None) -> None:
     from tperf.common import pystacks
 
     for name in PASSES:
-        if (name == "host" and a.no_memray) or (name == "python" and a.no_python):
+        if (
+            (name == "host" and a.no_memray)
+            or (name == "python" and a.no_python)
+            or (name == "device" and a.no_device)
+        ):
             continue
         command = [sys.executable, "-m", "tperf.memory.profile", *argv, "--record", name]
         if name == "python":
@@ -142,6 +150,8 @@ def main(argv: list[str] | None = None) -> None:
     if "python" in passes:
         profile["python_marks"] = passes["python"]["marks"]
         write_python_summary(a, passes["python"])
+    if passes.get("device", {}).get("device"):
+        profile["device"] = passes["device"]["device"]
     profile["passes"] = sorted(passes)
     profile["error"] = "; ".join(filter(None, [*(p.get("error") for p in passes.values()), *errors])) or None
     (a.out / "profile.json").write_text(json.dumps(profile, indent=1, default=str))
@@ -248,6 +258,7 @@ def record(a: argparse.Namespace) -> None:
     runner = BenchmarkRunner(logger, output_dir=str(a.out / "harness"))
     error = None
     weights: dict = {}
+    device_summary = None
     try:
         with torch.no_grad():
             mark("start")
@@ -256,7 +267,21 @@ def record(a: argparse.Namespace) -> None:
             weights = model_breakdown(runner.model)
             _tperf_phase_first_generation(runner, config)
             mark("first generation")
-            _tperf_phase_generations(runner, config, iterations)
+            if a.record == "device":
+                if cuda:
+                    from tperf.memory.device import record_device
+
+                    tokens = a.batch_size * a.num_tokens_to_generate
+                    from tperf.harness.framework.benchmark_runner import BenchmarkStreamer
+
+                    # the measured call itself: time_generate's garbage collection and memory flush would show as
+                    # GPU idle time that is the benchmark's, not the model's
+                    def generate() -> None:
+                        runner.model.generate(**runner.inputs, streamer=BenchmarkStreamer())
+
+                    device_summary = record_device(generate, tokens, a.out)
+            else:
+                _tperf_phase_generations(runner, config, iterations)
             mark("generations")
     except Exception as e:  # keep what was recorded: the report shows how far it got
         error = repr(e)
@@ -297,6 +322,7 @@ def record(a: argparse.Namespace) -> None:
         "load_memory": getattr(runner, "load_memory", {}),
         "weights": weights,
         "error": error,
+        "device": device_summary,
         "versions": {
             "python": platform.python_version(),
             "torch": torch.__version__,

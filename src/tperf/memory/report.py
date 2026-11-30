@@ -791,21 +791,42 @@ def findings(
           "Usually the CUDA context (a few hundred MB): more means library workspaces, another allocator, or a "
           "second context.") if outside is not None and outside > 1024 else None)  # fmt: skip
 
-    time_found, time_passed = time_findings(python)
+    time_found, time_passed = time_findings(python, profile.get("device"))
     return found + time_found, passed + time_passed
 
 
-def time_findings(python: dict | None) -> tuple[list[tuple[str, str, str]], list[str]]:
-    """The checks on the python pass, for the time report: same shape as findings()."""
+ONE_LINE_SHARE = 0.25  # one line holding this share of the generation's own time: likely a wait on the GPU
+
+
+def time_findings(python: dict | None, device: dict | None = None) -> tuple[list[tuple[str, str, str]], list[str]]:
+    """The checks on the python pass, for the time report: same shape as findings(). With no device pass, a line
+    that holds a large share of the generation is pointed at as a probable wait on the GPU: py-spy alone cannot tell
+    a wait from work, so it is a note, which the device pass (tperf.memory.device) replaces with a measurement."""
     gens = python_group(python, "generations")
     if not gens or not gens["seconds"]:
         return [], []
+    found: list[tuple[str, str, str]] = []
+    passed: list[str] = []
     compiling = gens["by_area"].get("torch.compile", 0)
     if compiling > 0.05 * gens["seconds"]:
-        return [("warn", f"{compiling:.2f} s of the later generations in torch.compile code",
-                 "Recompiling or guard checks after the first generation: a dynamic shape, or a guard that changes "
-                 "between calls.")], []  # fmt: skip
-    return [], ["no compilation in the measured generations"]
+        found.append(("warn", f"{compiling:.2f} s of the later generations in torch.compile code",
+                      "Recompiling or guard checks after the first generation: a dynamic shape, or a guard that "
+                      "changes between calls."))  # fmt: skip
+    else:
+        passed.append("no compilation in the measured generations")
+    workload = gens["seconds"] - gens["by_area"].get("(benchmark tool)", 0)
+    top = (gens.get("self") or [None])[0]
+    if not (device and device.get("idle")) and top and workload > 0:
+        share = top["seconds"] / workload
+        if share >= ONE_LINE_SHARE:
+            found.append(("info", f"One line holds {share:.0%} of the generation's time: {top['function']}",
+                          "If it reads a CUDA tensor on the host (.cpu(), .item(), bool(), .tolist()), this is the "
+                          "host waiting for the GPU, which is the GPU's time, not Python's. The cost is then the host "
+                          "work after it, while the GPU has nothing queued; the device pass measures that (GPU idle "
+                          "share, syncs per token)."))  # fmt: skip
+        else:
+            passed.append(f"no single line above {ONE_LINE_SHARE:.0%} of the generation")
+    return found, passed
 
 
 def findings_box(profile: dict, gpu: dict | None, host: dict | None, python: dict | None = None) -> str:
@@ -912,6 +933,94 @@ def python_section(python: dict | None, links: dict) -> str:
     if links.get("python_stacks"):
         parts.append(f"<p>All stacks: <a href='{esc(links['python_stacks'])}'>{esc(links['python_stacks'])}</a> "
                      "(folded stacks: open in <a href='https://www.speedscope.app'>speedscope.app</a>).</p>")  # fmt: skip
+    return "".join(parts)
+
+
+def device_section(device: dict | None, links: dict) -> str:
+    """The device pass (tperf.memory.device): does the GPU wait for Python?"""
+    if not device or not device.get("idle"):
+        return ""
+    idle, syncs, attribution = device["idle"], device.get("syncs") or {}, device.get("attribution")
+    refs = links.get("code")
+    per_token = syncs.get("per_token")
+    tiles = [
+        tile("GPU idle", f"{idle['idle_share']:.0%}", "of the generation, first kernel to last"),
+        tile("Idle per token", f"{idle['idle_ms_per_token']:.2f} ms", f"busy {idle['busy_ms_per_token']:.2f} ms"),
+        tile(
+            "Host syncs per token",
+            "–" if per_token is None else f"{per_token:.2f}",
+            f"{syncs.get('workload', 0):,} in one generation",
+        ),  # fmt: skip
+    ]
+    if idle.get("gaps"):
+        tiles.append(tile("Gaps between kernels", f"{idle['gap_mean_us']:,.0f} µs",
+                          f"mean of {idle['gaps']:,}; p95 {idle['gap_p95_us']:,.0f} µs, max "
+                          f"{idle['gap_max_us']:,.0f} µs"))  # fmt: skip
+    copies = idle.get("h2d_share", 0) + idle.get("d2h_share", 0)
+    if copies >= 0.005:
+        tiles.append(tile("Host ↔ GPU copies", f"{copies:.1%}",
+                          f"of the window: to GPU {idle['h2d_share']:.1%}, back {idle['d2h_share']:.1%}"))  # fmt: skip
+    launch = (attribution or {}).get("launch")
+    if launch:
+        tiles.append(tile("Launches onto an empty queue", f"{launch['empty_queue_share']:.0%}",
+                          f"started < 10 µs after launch; median delay {launch['median_us']:,.0f} µs (traced run: "
+                          "an upper bound)"))  # fmt: skip
+    parts = [
+        "<h2>Does the GPU wait for Python?</h2>",
+        "<p class='note'>Three more generations, each measuring one thing. Syncs: PyTorch's sync debug mode counts "
+        "every operation that makes the host wait for the GPU (<code>.item()</code>, <code>bool()</code>, "
+        "<code>.cpu()</code> of a CUDA tensor…), at the first frame outside torch; the benchmark tool's own (one per "
+        "generation) are not counted per token. Idle: <code>torch.profiler</code> with GPU activity only. A host "
+        "sync is free while the host is ahead of the GPU; it costs when the GPU then idles while the host prepares "
+        "the next step. In the Python time above, the wait is charged to the line that blocked, which is the GPU "
+        "working, not the cost.</p>",
+        f"<div class='tiles'>{''.join(tiles)}</div>",
+        "<h3>Idle time by gap length</h3>",
+        time_bars({k: v / 1e3 for k, v in (idle.get("idle_by_gap_ms") or {}).items()}, idle["idle_ms"] / 1e3),
+    ]
+    sites = syncs.get("sites") or []
+    if sites:
+        body = "".join(
+            f"<tr><td class='num'>{s['count']:,}</td><td>{esc(s['area'])}</td><td>{code(s['site'], refs)}"
+            + "".join(f"<br><small class='muted'>{esc(f)}</small>" for f in s["stack"][1:4])
+            + "</td></tr>"
+            for s in sites
+        )
+        parts.append("<h3>Where the host syncs</h3><div class='table-wrap'><table><thead><tr><th class='num'>Calls"
+                     f"</th><th>Area</th><th>Call site, then its callers</th></tr></thead><tbody>{body}</tbody>"
+                     "</table></div>")  # fmt: skip
+    if attribution and attribution.get("functions"):
+        body = "".join(
+            f"<tr><td class='num'>{f['share']:.0%}</td><td>{esc(f['area'])}</td><td>{code(f['function'], refs)}</td>"
+            "</tr>"
+            for f in attribution["functions"]
+        )
+        parts.append(
+            "<h3>What the host runs while the GPU idles</h3><p class='note'>Python functions' own time inside the "
+            "GPU's idle gaps (10 µs or longer), from a generation traced with Python stacks. The tracer slows the "
+            "host down, so only the shares mean something; the rest of the gaps is time outside Python (C++, the "
+            "driver).</p><div class='table-wrap'><table><thead><tr><th class='num'>Share of idle</th><th>Area</th>"
+            f"<th>Function</th></tr></thead><tbody>{body}</tbody></table></div>"
+        )
+    blocking = (attribution or {}).get("blocking") or {}
+    if blocking.get("sites"):
+        total = blocking["blocked_ms"]
+        body = "".join(
+            f"<tr><td class='num'>{b['ms'] / total:.0%}</td><td class='num'>{b['count']:,}</td><td>{esc(b['area'])}"
+            f"</td><td>{code(b['site'], refs)}</td></tr>"
+            for b in blocking["sites"]
+        )
+        parts.append(
+            "<h3>Where the host blocks on the GPU</h3><p class='note'>The host's synchronizations and copies back "
+            "from the GPU in the traced generation, by the Python call site outside torch that made them. Blocking "
+            "is the GPU's time showing up on the host: it costs only when the GPU then idles (above).</p>"
+            "<div class='table-wrap'><table><thead><tr><th class='num'>Share of blocked time</th><th class='num'>"
+            f"Calls</th><th>Area</th><th>Call site</th></tr></thead><tbody>{body}</tbody></table></div>"
+        )
+    if links.get("device_trace"):
+        parts.append(f"<p class='muted'>Traces for Perfetto (ui.perfetto.dev): <a href='{esc(links['device_trace'])}'>"
+                     "GPU only</a>" + (f", <a href='{esc(links['device_trace_host'])}'>host and GPU</a>"
+                                       if links.get("device_trace_host") else "") + ".</p>")  # fmt: skip
     return "".join(parts)
 
 
@@ -1118,10 +1227,15 @@ def render_time_body(profile: dict, python: dict | None, links: dict) -> str:
     parts = [f"<div class='mem'><h1>{esc(time_title_of(profile))}</h1>", meta_line(profile)]
     if links.get("memory"):
         parts.append(f"<p>Where the memory went: <a href='{esc(links['memory'])}'>memory report</a>.</p>")
-    found, passed = time_findings(python)
+    from tperf.memory.device import device_findings
+
+    found, passed = time_findings(python, profile.get("device"))
+    device_found, device_passed = device_findings(profile.get("device"))
+    found, passed = found + device_found, passed + device_passed
     if found or passed:
         parts.append(checks_box(found, passed))
     parts.append(python_section(python, links))
+    parts.append(device_section(profile.get("device"), links))
     parts.append("</div>")
     return "".join(parts)
 
@@ -1214,10 +1328,17 @@ def build(profile_dir: Path) -> Path:
     if (profile_dir / "python.folded").exists():
         links["python_stacks"] = "python.folded"
         files.append(("python.folded", "py-spy's stacks, folded (speedscope.app, flamegraph.pl)"))
-    if python is not None:
+    if python is not None or profile.get("device"):
         time_links = {} if profile.get("kind") == "serve" else {"memory": "report.html"}  # serve: no memory pass
         if "python_stacks" in links:
             time_links["python_stacks"] = "python.folded"
+        for name, key in (
+            ("device_trace.json.gz", "device_trace"),
+            ("device_trace_host.json.gz", "device_trace_host"),
+        ):
+            if (profile_dir / name).exists():
+                time_links[key] = name
+                files.append((name, "the device pass's profiler trace (ui.perfetto.dev)"))
         (profile_dir / "time.html").write_text(render_time(profile, python, time_links))
         links["time"] = "time.html"
         files.append(("time.html", "the time report: the python pass"))

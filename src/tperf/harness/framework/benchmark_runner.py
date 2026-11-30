@@ -338,6 +338,7 @@ class BenchmarkRunner:
             startup["measurement_peak_memory_mb"] = self._peak_memory_mb()
             startup.update(self._memory_guard(self._phase_memory, "measurement", memory_before))
             startup.update(self._memory_guard(self._resident_memory, host_peak_reset))
+            startup.update(self._memory_guard(self._host_syncs, config))
             if startup["measurement_compiled_graphs"]:
                 self.logger.warning(
                     f"{config.name}: {startup['measurement_compiled_graphs']} graph(s) compiled during measurements"
@@ -349,6 +350,19 @@ class BenchmarkRunner:
                 self.profile_generate(num_tokens_to_profile, config.name)
 
             return result
+
+    def _host_syncs(self, config: BenchmarkConfig) -> dict[str, Any]:
+        """Host syncs per generated token, from one more generation after the measurements (not timed): every
+        operation that makes the host wait for the GPU, counted by PyTorch's sync debug mode; the benchmark tool's own
+        are left out (tperf.memory.device). CUDA and generate() only."""
+        if config.continuous_batching or not torch.cuda.is_available():
+            return {}
+        from tperf.memory.device import SyncRecorder, summarize_syncs
+
+        with SyncRecorder() as recorder:
+            self.time_generate(config, warmup=True)
+        tokens = config.batch_size * config.num_tokens_to_generate
+        return {"host_syncs_per_token": summarize_syncs(recorder.calls, tokens, 1)["per_token"]}
 
     @staticmethod
     def _compile_counters() -> dict[str, int]:

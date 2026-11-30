@@ -55,6 +55,8 @@ METRICS = {
     "load_amp": ("derived:load_rss_per_weight", "Host peak RSS while loading ÷ model size", "×", False),
     "load_anon": ("startup_load_host_rss_anon_mb", "Host anonymous RSS after load (copies)", "MB", False),
     "gen_rss": ("startup_generate_host_peak_rss_mb", "Host peak RSS during generation", "MB", False),
+    # Host waits on the GPU per generated token, from one untimed generation (tperf.memory.device)
+    "syncs": ("startup_host_syncs_per_token", "Host syncs per token", "syncs/token", False),
 }
 
 

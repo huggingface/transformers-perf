@@ -35,6 +35,7 @@ A *run* is one harness (`tperf.harness.run_benchmarks`) invocation. Runs repeate
 | `startup_load_host_peak_rss_mb`, `startup_load_host_rss_anon_mb`, `startup_load_host_rss_file_mb`, `startup_load_disk_read_mb`, `startup_load_file_read_mb`, `startup_load_device_allocated_mb` | model load: host peak RSS, anonymous (copies) versus file-backed (mmap'd safetensors) RSS, MB fetched from storage (read calls and page faults on mapped safetensors: the model's size on a cold load, near zero from the page cache) and MB through read calls (mapped files excluded), device memory after it |
 | `startup_{first_generate,measurement}_{working_set_mb,peak_reserved_mb,alloc_retries}` | per phase: peak allocated above what was held when it started (KV cache, activations, workspaces), the allocator's peak reserve, and allocations it had to retry after freeing its cache |
 | `startup_generate_host_peak_rss_mb`, `startup_process_gpu_mb`, `startup_non_torch_gpu_mb` | host peak RSS over the generations; after them, GPU memory NVML charges the process, and the part outside torch's allocator (CUDA context, library workspaces) |
+| `startup_host_syncs_per_token` | operations that made the host wait for the GPU (`.item()`, `bool()`, `.cpu()` of a CUDA tensor…) per generated token, counted by PyTorch's sync debug mode in one untimed generation after the measurements; the benchmark tool's own are left out. CUDA and `generate()` only (null otherwise) |
 | `series_key` | hash of model, scenario, instance type, GPU and SM clock: rows with the same key are comparable |
 
 ## Querying
