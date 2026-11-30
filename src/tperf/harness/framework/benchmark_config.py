@@ -74,6 +74,7 @@ class BenchmarkConfig:
         compile_kwargs: dict[str, Any] | None = None,
         kernelize: bool = False,
         tp_plan: str | dict[str, str] | None = None,
+        pp_size: int = 1,
         name: str | None = None,
         skip_validity_check: bool = False,
     ) -> None:
@@ -89,6 +90,7 @@ class BenchmarkConfig:
         # Generation parameters
         self.attn_implementation = attn_implementation
         self.tp_plan = tp_plan
+        self.pp_size = pp_size  # pipeline stages; the rest of WORLD_SIZE goes to tensor parallelism (with a tp_plan)
         # Optimization parameters
         if compile_kwargs is None:
             self.compile_config = None
@@ -147,18 +149,27 @@ class BenchmarkConfig:
 
     @property
     def distributed_config(self) -> DistributedConfig | None:
-        """Translate `tp_plan` into the `DistributedConfig` that `from_pretrained` expects, or `None` if no TP."""
-        if self.tp_plan is None:
+        """Translate `tp_plan` and `pp_size` into the `DistributedConfig` that `from_pretrained` expects, or `None` if
+        neither. WORLD_SIZE ranks = pp_size pipeline stages x the tensor parallel size (1 without a tp_plan)."""
+        if self.tp_plan is None and self.pp_size <= 1:
             return None
         # `torchrun` sets WORLD_SIZE; without it there is no process group to shard over.
-        tp_size = int(os.environ.get("WORLD_SIZE", 1))
-        if tp_size <= 1:
+        world = int(os.environ.get("WORLD_SIZE", 1))
+        if world <= 1:
             raise ValueError(
-                "Tensor parallelism was requested, but WORLD_SIZE is not set to more than 1. Launch the benchmark "
-                "with `torchrun --nproc_per_node=<num_gpus> ...` to run with tensor parallelism."
+                "Tensor or pipeline parallelism was requested, but WORLD_SIZE is not set to more than 1. Launch the "
+                "benchmark with `torchrun --nproc_per_node=<num_gpus> ...`."
             )
+        if world % self.pp_size:
+            raise ValueError(f"WORLD_SIZE ({world}) is not a multiple of pp_size ({self.pp_size})")
+        tp_size = world // self.pp_size if self.tp_plan is not None else 1
+        if tp_size * self.pp_size != world:
+            raise ValueError(f"pp_size={self.pp_size} without a tp_plan needs WORLD_SIZE={self.pp_size}, got {world}")
         # `DistributedConfig.tp_plan` only takes an explicit plan; leaving it as None makes it use the model's own.
-        return DistributedConfig(tp_size=tp_size, tp_plan=self.tp_plan if isinstance(self.tp_plan, dict) else None)
+        kwargs = {"tp_size": tp_size, "tp_plan": self.tp_plan if isinstance(self.tp_plan, dict) else None}
+        if self.pp_size > 1:  # transformers before pipeline parallelism (2026-09) has no pp_size
+            kwargs["pp_size"] = self.pp_size
+        return DistributedConfig(**kwargs)
 
     def infer_name(self, compact: bool = True) -> str:
         """Infer a human-readable name for the benchmark config, either compact or verbose."""
@@ -171,6 +182,8 @@ class BenchmarkConfig:
             kernelize_str = "kernelized" if self.kernelize else "unkernelized"
             continuous_batching_str = "cb" if self.continuous_batching else "generate"
             tp_str = "tp" if self.tp_plan is not None else "no_tp"
+            if self.pp_size > 1:
+                tp_str += f"-pp{self.pp_size}"
             sep = "-"
         else:
             iter_str = f"{self.warmup_iterations} warmup, {self.measurement_iterations} iterations"
@@ -184,6 +197,8 @@ class BenchmarkConfig:
                 tp_str = "no_tp"
             else:
                 tp_str = "tp_custom" if isinstance(self.tp_plan, dict) else "tp_auto"
+            if self.pp_size > 1:
+                tp_str += f", {self.pp_size} pipeline stages"
             sep = ", "
         return sep.join(
             [
@@ -216,6 +231,7 @@ class BenchmarkConfig:
             "compile_kwargs": self.compile_config.to_dict() if self.compile_config is not None else None,
             "kernelize": self.kernelize,
             "tp_plan": self.tp_plan,
+            **({"pp_size": self.pp_size} if self.pp_size > 1 else {}),  # absent at 1: the config hash is unchanged
         }
 
     @classmethod
@@ -232,6 +248,7 @@ class BenchmarkConfig:
             compile_kwargs=data.get("compile_kwargs"),
             kernelize=data.get("kernelize", False),
             tp_plan=data.get("tp_plan"),
+            pp_size=data.get("pp_size") or 1,
             name=data.get("name"),
             skip_validity_check=skip_validity_check,
         )

@@ -14,6 +14,9 @@ Environment:
                 each turn. Each side's requests are its samples (ttft, itl, e2e, tok/s; load = server start).
                 SERVE_SCENARIOS defaults to scenarios/serve-multiturn.jsonl, SERVE_BENCH_ARGS adds tperf.serve.bench
                 arguments (BENCH_ARGS and SCENARIOS are not used)
+  PROCESSORS    instead of the harness, run these tperf.processors.bench scenarios (.jsonl) on each side, with NCORES
+                torch threads (a scenario's own "threads" is ignored): multimodal processors on CPU, and encoders on the
+                side's GPU. Each call is a sample (e2e = the call's time). MODEL only picks the checkpoint pre-downloaded
   BENCH_ARGS    tperf.harness.run_benchmarks arguments (default: -w 5 -i 10 -b 1 -s 128 -n 64). A PR changes the
                 cost of prefill and/or of each decode step, so a few dozen decode steps show it as well as hundreds:
                 raise -n only when the change needs a longer sequence (e.g. crossing a sliding window)
@@ -215,6 +218,11 @@ def main(argv: list[str] | None = None) -> None:
     serve = os.environ.get("SERVE", "")
     serve_scenarios = os.environ.get("SERVE_SCENARIOS", str(ROOT / "scenarios/serve-multiturn.jsonl"))
     serve_extra = shlex.split(os.environ.get("SERVE_BENCH_ARGS", ""))
+    processors = os.environ.get("PROCESSORS", "")
+    if processors:
+        if tp > 1 or serve:
+            die("PROCESSORS runs alone, one GPU per side (no TP, no SERVE)")
+        bench_args = "processors"
     if serve:
         from tperf.serve.run import SERVE_IMPORTS, scenario_index
 
@@ -316,6 +324,13 @@ def main(argv: list[str] | None = None) -> None:
             scp_to([serve_scenarios], f"{ab}/serve-scenarios.jsonl")
             if ssh([PY, "-c", SERVE_IMPORTS], check=False).returncode:
                 die("the bench host's harness venv lacks transformers' serving dependencies: run `tperf host install`")
+        elif processors:
+            scen_arg = []
+            lines = [json.loads(x) for x in Path(processors).read_text().splitlines() if x.startswith("{")]
+            text = "".join(json.dumps({k: v for k, v in x.items() if k != "threads"}) + "\n" for x in lines)
+            local = out / "processors.jsonl"
+            local.write_text(text)
+            scp_to([str(local)], f"{ab}/processors.jsonl")
         elif scenarios:
             scp_to([scenarios], f"{ab}/scenarios.jsonl")
             scen_arg = ["--config-file", f"{ab}/scenarios.jsonl"]
@@ -341,7 +356,7 @@ def main(argv: list[str] | None = None) -> None:
         lines += [
             f"head_patches={names(head_patches)}",
             f"head_extra_patches={names(head_extra_patches)}",
-            f"bench_args={bench_args} scenarios={serve_scenarios if serve else scenarios or 'level 1'} "
+            f"bench_args={bench_args} scenarios={serve_scenarios if serve else processors or scenarios or 'level 1'} "
             f"harness={version} "
             f"harness_patches={names(harness_patches)}",
             f"kernels base={kernels_dirs['base'] or 'venv'} head={kernels_dirs['head'] or 'venv'}",
@@ -397,6 +412,14 @@ def main(argv: list[str] | None = None) -> None:
                 *shlex.split(bench_args), *scen_arg, *tp_args, "--no-gpu-monitoring", "--commit-id", sha,
                 "--log-level", "WARNING",
             ]  # fmt: skip
+            if processors:
+                # torchvision and Pillow come from /opt/bench/proc-deps, as in the daily processors suite
+                # (each scenario names its own checkpoint: only MODEL's is pre-downloaded, so not HF_HUB_OFFLINE)
+                run_env.update(PYTHONPATH=f"{env['PYTHONPATH']}:/opt/bench/proc-deps", OMP_NUM_THREADS=ncores)
+                workload = [
+                    PY, "-m", "tperf.processors.bench", "--scenarios", f"{ab}/processors.jsonl",
+                    "--output-dir", f"{out_dir}/processors", "--threads", ncores,
+                ]  # fmt: skip
             if serve:
                 # the server inherits this process's CPUs and memory node; HF_HUB_OFFLINE: the model is downloaded
                 run_env.update(HF_HUB_OFFLINE=1, OMP_NUM_THREADS=ncores)
@@ -439,6 +462,8 @@ def main(argv: list[str] | None = None) -> None:
 
         if profile and sequential:
             log("No profiles: one GPU runs the sides in turn")
+        elif profile and processors:
+            log("No profiles for PROCESSORS")
         elif profile and tp == 1:
             serve_args = None
             if serve:

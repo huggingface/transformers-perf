@@ -1,6 +1,6 @@
 """Benchmark a transformers PR against main on the bench host, from anywhere: tperf bench <PR>.
 
-Usage: tperf bench <PR> [--box NAME] [--compile] [--load] [--no-wait]
+Usage: tperf bench <PR> [--box NAME] [--compile] [--load] [--tp] [--serve] [--processors] [--all] [--no-wait]
 
 Queues a PR bench on the dashboard (sign in first: tperf auth login). The bench host's worker runs `tperf ab` of the
 PR's head against its merge-base with main on the daily scenarios, one at a time; this command prints each scenario's
@@ -9,7 +9,10 @@ result as it lands and the results page when the bench ends. --no-wait prints th
 compiled daily scenarios (torch.compile, CUDA graphs) to the uncompiled ones: a change to a compiled-only path shows
 nowhere else. --load adds the from_pretrained benches (a bf16 and an FP8 checkpoint, compared on load time): the
 daily scenarios load the model outside their measurements, so a loading or quantization change shows nowhere else. A PR
-touching that code gets them without --load. The run is posted in #transformers-benchmark too.
+touching that code gets them without --load. --tp adds the tensor and pipeline parallel scenarios (torchrun over two GPUs
+per side), --serve the `transformers serve` chat, --processors the multimodal processors and encoders; a PR touching
+the distributed, serving or processor code gets them without asking. --all asks for every one of them. The run is
+posted in #transformers-benchmark too.
 """
 
 import argparse
@@ -36,6 +39,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--box", default="", help="bench box name (default: the dashboard's default box)")
     parser.add_argument("--compile", action="store_true", help="also run the compiled daily scenarios")
     parser.add_argument("--load", action="store_true", help="also run the from_pretrained (load time) scenarios")
+    parser.add_argument("--tp", action="store_true", help="also run the tensor and pipeline parallel scenarios")
+    parser.add_argument("--serve", action="store_true", help="also run the transformers serve scenarios")
+    parser.add_argument("--processors", action="store_true", help="also run the multimodal processor/encoder ones")
+    parser.add_argument("--all", action="store_true", help="every scenario: compiled, load, tp, serve, processors")
     parser.add_argument("--no-wait", action="store_true", help="queue it and print the results page")
     args = parser.parse_args(argv)
     try:
@@ -45,6 +52,7 @@ def main(argv: list[str] | None = None) -> int:
             **({"box": args.box} if args.box else {}),
             **({"compile": True} if args.compile else {}),
             **({"load": True} if args.load else {}),
+            **{k: True for k in ("tp", "serve", "processors", "all") if getattr(args, k)},
         }
         job = request("/benchmarks/pr-bench", body=body, token=token)
     except DashboardError as e:

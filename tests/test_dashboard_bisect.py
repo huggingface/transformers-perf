@@ -27,9 +27,28 @@ def test_one_scenario_of_a_level_suite():
 
 
 def test_what_the_bisect_cannot_rerun():
-    assert bisect_job(ROW | {"tp": 2}) is None
-    assert bisect_job(ROW | {"scenario": "serve:multiturn"}) is None
     assert bisect_job(ROW | {"bench_args": None}) is None
+
+
+def test_a_tensor_parallel_scenario_reruns_under_torchrun():
+    row = ROW | {"tp": True, "bench_args": "-w 5 -i 10 -b 1 -s 128 -n 64 --config-file /x/tp.jsonl --enable-tp "
+                 "--nproc-per-node 2", "attn_implementation": "sdpa"}  # fmt: skip
+    assert bisect_job(row) == {"bench_args": "-w 5 -i 10 -b 1 -s 128 -n 64", "config": {"attn_implementation": "sdpa"},
+                               "bench": "parallel", "tp": 2}  # fmt: skip
+    # published before the daily run recorded the torchrun size: its TP suite has two GPUs
+    old = row | {"bench_args": "-w 5 -i 10 -b 1 -s 128 -n 64 --config-file /x/tp.jsonl"}
+    assert bisect_job(old)["tp"] == 2
+
+
+def test_a_pipeline_parallel_scenario_keeps_its_stages():
+    row = ROW | {"tp": False, "pp_size": 2, "attn_implementation": "sdpa",
+                 "bench_args": "-n 64 --config-file /x/tp.jsonl --enable-tp --nproc-per-node 2"}  # fmt: skip
+    assert bisect_job(row) == {"bench_args": "-n 64", "config": {"attn_implementation": "sdpa", "pp_size": 2},
+                               "bench": "parallel", "tp": 2}  # fmt: skip
+
+
+def test_a_serve_scenario_reruns_by_name():
+    assert bisect_job(ROW | {"scenario": "serve:chat"}) == {"serve": "chat", "bench": "serve"}
 
 
 def serve_row(day: str, ttft: float, run: int) -> dict:
@@ -40,12 +59,12 @@ def serve_row(day: str, ttft: float, run: int) -> dict:
             "ttft_ms_median": ttft, "e2e_ms_median": 900.0, "bench_args": "serve chat"}  # fmt: skip
 
 
-def test_daily_serve_runs_are_a_serve_series_that_cannot_be_bisected():
+def test_daily_serve_runs_are_a_serve_series():
     from tperf.dashboard.build import main_series
 
     rows = [serve_row("2026-11-26", 30.0 + i, i) for i in range(3)]
     (series,) = main_series(rows)
-    assert series["group"] == "Serve" and series["bisect"] is None
+    assert series["group"] == "Serve" and series["bisect"] == {"serve": "chat", "bench": "serve"}
     assert series["instance_type"] == "g5.48xlarge"
     assert series["scenario"].startswith("transformers serve, chat")
     assert series["points"][0]["values"]["ttft"][0] == 31.0 and series["points"][0]["runs"] == 3

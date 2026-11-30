@@ -264,7 +264,49 @@ def series_key(row: dict) -> str:
     key = [row[k] for k in ("model_id", "scenario", "instance_type", "gpu_name", "sm_clock_mhz")]
     if row.get("tp"):
         key.append("tp")
+    if (row.get("pp_size") or 1) > 1:  # PP scenario names already differ; this keeps a PP row out of a TP series
+        key.append(f"pp{row['pp_size']}")
     return hashlib.sha256(json.dumps(key).encode()).hexdigest()[:16]
+
+
+def world_size(bench_args: str | None) -> int:
+    """The torchrun size a run had: `tperf ab` and the daily run record `--nproc-per-node N` in bench_args."""
+    m = re.search(r"--nproc-per-node[ =](\d+)", bench_args or "")
+    return int(m.group(1)) if m else 1
+
+
+def processor_ab_rows(manifest: dict, run_dir: Path) -> list[dict]:
+    """A `tperf ab` side run with PROCESSORS: each tperf.processors.bench scenario as one harness-shaped row, its
+    per-call times as the e2e samples, so `tperf ab compare` (and a PR bench's e2e verdict) reads it like a generation
+    scenario. The scenario is named `processors:<name>`."""
+    rows = []
+    for f in sorted(run_dir.glob("processors/processor_*.json")):
+        r = json.loads(f.read_text())
+        samples = r.get("samples_s") or []
+        row = {
+            **manifest,
+            "model_id": r["config"].get("model") or manifest.get("model_id"),
+            "scenario": f"processors:{r['name']}",
+            "attn_implementation": None,
+            "compile_mode": None,
+            "kernelize": False,
+            "continuous_batching": False,
+            "tp": False,
+            "pp_size": 1,
+            "batch_size": r["config"].get("batch"),
+            "sequence_length": None,
+            "num_tokens_to_generate": None,
+            "warmup_iterations": None,
+            "measurement_iterations": len(samples),
+            "success": bool(r.get("success") and samples),
+            "n_samples": len(samples),
+            "startup_load_time_s": r.get("load_s"),
+        }
+        for stat, value in stats(samples, 1e3).items():
+            row[f"e2e_ms_{stat}"] = value
+        row["series_key"] = series_key(row)
+        rows.append(row)
+    return rows
 
 
 def serve_row(manifest: dict, results: dict) -> dict:
@@ -282,6 +324,7 @@ def serve_row(manifest: dict, results: dict) -> dict:
         "kernelize": False,
         "continuous_batching": "--continuous-batching" in (a.get("server_args") or "").split(),
         "tp": False,
+        "pp_size": 1,
         "batch_size": a.get("concurrency"),
         "sequence_length": a.get("system_tokens"),
         "num_tokens_to_generate": a.get("max_tokens"),
@@ -311,6 +354,8 @@ def scenario_rows(run_dir: Path) -> list[dict]:
     serve = run_dir / "serve" / "results.json"  # a `tperf ab` side run with SERVE
     if serve.exists():
         rows.append(serve_row(manifest, json.loads(serve.read_text())) | probe)
+    rows += [row | probe for row in processor_ab_rows(manifest, run_dir)]
+    world = world_size(manifest.get("bench_args"))
     for file in sorted(run_dir.rglob("*_benchmark_*.json")):
         for entry in json.loads(file.read_text()).values():
             config, meas, meta = entry["config"], entry["measurements"], entry["metadata"]
@@ -324,7 +369,9 @@ def scenario_rows(run_dir: Path) -> list[dict]:
                 "compile_mode": compile_kwargs.get("mode") if compile_kwargs else None,
                 "kernelize": bool(config.get("kernelize")),
                 "continuous_batching": bool(config.get("continuous_batching")),
-                "tp": bool(config.get("tp_plan")),
+                # `--enable-tp` gives every scenario a plan; with pp_size == world there is no rank left to shard over
+                "tp": bool(config.get("tp_plan")) and world // (config.get("pp_size") or 1) > 1,
+                "pp_size": config.get("pp_size") or 1,
                 "batch_size": config["batch_size"],
                 "sequence_length": config["sequence_length"],
                 "num_tokens_to_generate": config["num_tokens_to_generate"],
@@ -360,7 +407,7 @@ COLUMNS = [
     *("schema_version", "run_id", "group_id", "run_index", "label", "started_at"),
     *("source", "pr_number", "branch", "commit_id", "commit_date", "commit_subject", "ab_id", "ab_side", "ab_round"),
     *("model_id", "bench_args", "harness_commit", "scenario", "attn_implementation", "compile_mode", "kernelize"),
-    *("continuous_batching", "tp", "batch_size", "sequence_length", "num_tokens_to_generate"),
+    *("continuous_batching", "tp", "pp_size", "batch_size", "sequence_length", "num_tokens_to_generate"),
     *("warmup_iterations", "measurement_iterations", "success", "n_samples"),
     *METRIC_COLUMNS,
     *STARTUP_COLUMNS,

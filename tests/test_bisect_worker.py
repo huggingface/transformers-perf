@@ -175,25 +175,92 @@ def test_a_result_columns_unit():
     assert worker.unit("") == "value"
 
 
+def sc(config: dict) -> dict:
+    return {"model": "m", "label": "l", "scenario": config}
+
+
 def test_a_pr_bench_tells_compiled_from_uncompiled_scenarios():
     eager = {"attn_implementation": "sdpa", "compile_mode": None, "kernelize": False, "continuous_batching": False}
     compiled = {**eager, "compile_mode": "reduce-overhead"}
-    assert worker.same_scenario(eager, {"attn_implementation": "sdpa"})
-    assert not worker.same_scenario(compiled, {"attn_implementation": "sdpa"})
+    assert worker.same_scenario(eager, sc({"attn_implementation": "sdpa"}))
+    assert not worker.same_scenario(compiled, sc({"attn_implementation": "sdpa"}))
     assert worker.same_scenario(
-        compiled, {"attn_implementation": "sdpa", "compile_kwargs": {"mode": "reduce-overhead"}}
+        compiled, sc({"attn_implementation": "sdpa", "compile_kwargs": {"mode": "reduce-overhead"}})
     )
-    assert worker.same_scenario(compiled, {"attn_implementation": "sdpa", "compile_kwargs": {}})
-    assert not worker.same_scenario(compiled, {"attn_implementation": "sdpa", "compile_kwargs": {"mode": "default"}})
-    assert not worker.same_scenario(eager, {"attn_implementation": "sdpa", "compile_kwargs": {}})
-    assert not worker.same_scenario({**eager, "continuous_batching": True}, {"attn_implementation": "sdpa"})
-    assert not worker.same_scenario(eager, {"attn_implementation": "flash_attention_2"})
+    assert worker.same_scenario(compiled, sc({"attn_implementation": "sdpa", "compile_kwargs": {}}))
+    assert not worker.same_scenario(
+        compiled, sc({"attn_implementation": "sdpa", "compile_kwargs": {"mode": "default"}})
+    )
+    assert not worker.same_scenario(eager, sc({"attn_implementation": "sdpa", "compile_kwargs": {}}))
+    assert not worker.same_scenario({**eager, "continuous_batching": True}, sc({"attn_implementation": "sdpa"}))
+    assert not worker.same_scenario(eager, sc({"attn_implementation": "flash_attention_2"}))
+
+
+def test_a_pr_bench_tells_pipeline_parallel_serve_and_processor_scenarios_apart():
+    eager = {"attn_implementation": "sdpa", "compile_mode": None, "kernelize": False, "continuous_batching": False}
+    tp = {**eager, "tp": True, "pp_size": 1}
+    pp = {**eager, "tp": False, "pp_size": 2}
+    assert worker.same_scenario(tp, sc({"attn_implementation": "sdpa"}) | {"bench": "parallel", "tp": 2})
+    assert not worker.same_scenario(pp, sc({"attn_implementation": "sdpa"}) | {"bench": "parallel", "tp": 2})
+    assert worker.same_scenario(pp, sc({"attn_implementation": "sdpa", "pp_size": 2}) | {"bench": "parallel"})
+    serve = {"bench": "serve", "serve": "chat", "model": "m", "label": "l"}
+    assert worker.same_scenario({"scenario": "serve:chat"}, serve)
+    assert not worker.same_scenario({"scenario": "serve:other"}, serve)
+    proc = {"bench": "processors", "processors": {"model": "m"}, "name": "p1", "model": "m", "label": "l"}
+    assert worker.same_scenario({"scenario": "processors:p1"}, proc)
+    assert not worker.same_scenario({"scenario": "processors:p2"}, proc)
+
+
+def test_pr_bench_groups_one_ab_per_launch():
+    gen = sc({"attn_implementation": "sdpa"}) | {"bench_args": "-n 64"}
+    par = sc({"attn_implementation": "sdpa"}) | {"bench_args": "-n 64", "bench": "parallel", "tp": 2}
+    par_pp = sc({"attn_implementation": "sdpa", "pp_size": 2}) | {"bench_args": "-n 64", "bench": "parallel", "tp": 2}
+    p1 = {"bench": "processors", "processors": {"model": "a"}, "name": "p1", "model": "a", "label": "l"}
+    p2 = {"bench": "processors", "processors": {"model": "b"}, "name": "p2", "model": "b", "label": "l"}
+    keys = {worker.group_key(x) for x in (gen, par, par_pp, p1, p2)}
+    assert len(keys) == 3  # generation, the parallel scenarios together, every processor scenario together
+    assert worker.group_spec([p1, p2]) == {"model": "a", "processors": [{"model": "a"}, {"model": "b"}]}
+
+
+def test_tp_gpu_groups_follow_the_box(monkeypatch):
+    monkeypatch.delenv("TP_GPUS", raising=False)
+    assert worker.tp_gpus(2, [0, 0, 0, 0, 1, 1, 1, 1]) == "0,1 4,5"  # one per NUMA node
+    assert worker.tp_gpus(2, [0, 0, 0, 0]) == "0,1 2,3"  # g5.12xlarge
+    assert worker.tp_gpus(2, [0, 0]) == "0,1"  # the sides in turn
+    import pytest
+
+    with pytest.raises(ValueError):
+        worker.tp_gpus(2, [0])
+    monkeypatch.setenv("TP_GPUS", "2,3 0,1")
+    assert worker.tp_gpus(2, [0, 0, 0, 0]) == "2,3 0,1"
+
+
+def test_scenario_env_sets_the_ab_launch(monkeypatch):
+    import os
+
+    for k in worker.scenario_env.KEYS:
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("SERVE", "left-over")
+    with worker.scenario_env(
+        {"model": "m", "bench_args": "-n 64", "scenarios": [{"a": 1}], "tp": 2, "gpus": "0,1 2,3"}
+    ):
+        assert (os.environ["TP"], os.environ["GPUS"], os.environ["BENCH_ARGS"]) == ("2", "0,1 2,3", "-n 64")
+        assert "SERVE" not in os.environ and open(os.environ["SCENARIOS"]).read() == '{"a": 1}\n'
+    assert os.environ["SERVE"] == "left-over" and "TP" not in os.environ
+    with worker.scenario_env({"model": "m", "processors": [{"model": "m", "batch": 8}]}):
+        assert os.environ["PROFILE"] == "0" and "SCENARIOS" not in os.environ
+        assert open(os.environ["PROCESSORS"]).read() == '{"model": "m", "batch": 8}\n'
+    with worker.scenario_env({"model": "m", "serve": "chat"}):
+        assert os.environ["SERVE"] == "chat" and "SCENARIOS" not in os.environ
 
 
 def test_daily_due_once_a_day_after_its_time_and_not_on_a_fresh_install(tmp_path, monkeypatch):
     state = tmp_path / "daily-last"
     monkeypatch.setenv("DAILY_STATE", str(state))
-    at = lambda h, m=0, d=26: datetime(2026, 11, d, h, m, tzinfo=UTC)
+
+    def at(h, m=0, d=26):
+        return datetime(2026, 11, d, h, m, tzinfo=UTC)
+
     monkeypatch.delenv("DAILY_AT_UTC", raising=False)
     assert worker.daily_due(at(4)) is False  # the timer runs it
     monkeypatch.setenv("DAILY_AT_UTC", "03:00")

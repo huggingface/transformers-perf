@@ -31,6 +31,8 @@ Environment:
   DAILY_STATE         file holding the date of the last daily run started here (default: daily-last)
   BISECT_BOX          this box's name, for the logs (the dashboard knows the box from the token)
   GPUS                the two GPUs of each A/B (default "1 5": not the daily suites' GPUs 0 and 4)
+  TP_GPUS             the two GPU groups of a tensor/pipeline parallel scenario's A/B, e.g. "0,1 2,3" (default: from
+                      GPU_NUMA_MAP, two GPUs of one NUMA node per side; one group on a two-GPU box, the sides in turn)
 """
 
 from __future__ import annotations
@@ -191,21 +193,25 @@ def run_pr(job: dict) -> None:
     job_id, pr = str(job["id"]), int(job["pr"])
     metric, rounds = job.get("metric") or "e2e", int(job.get("rounds") or 6)
     log(f"Job {job_id}: PR #{pr}, {len(job['scenarios'])} scenarios")
-    groups: dict[tuple[str, str], list[dict]] = {}
+    groups: dict[tuple, list[dict]] = {}
     for sc in job["scenarios"]:
-        groups.setdefault((sc["model"], sc.get("bench_args") or ""), []).append(sc)
+        groups.setdefault(group_key(sc), []).append(sc)
     measured, ab_ids, commits = 0, [], {}
-    for (model, bench_args), scs in groups.items():
-        with scenario_env({"model": model, "bench_args": bench_args, "scenarios": [sc["scenario"] for sc in scs]}):
-            out_dir = ab_pr(pr, rounds)
+    for _key, scs in groups.items():
+        try:
+            with scenario_env(group_spec(scs)):
+                out_dir = ab_pr(pr, rounds)
+        except ValueError as e:  # this box cannot run the group (e.g. TP on a one-GPU box)
+            log(f"Job {job_id}: skipped {len(scs)} scenario(s): {e}")
+            out_dir = ""
         rows = [r for d in sorted(Path(out_dir).glob("round*-*")) if (d / "manifest.json").exists()
                 for r in scenario_rows(d)] if out_dir else []  # fmt: skip
         if out_dir:
             ab_ids.append(Path(out_dir).name.removeprefix("ab-"))
         entries = analyze(rows)["scenarios"] if rows else []
         for sc in scs:
-            step = {"model": model, "scenario": sc["label"], "metric": sc.get("metric") or metric}
-            entry = next((e for e in entries if e["pairs"] and same_scenario(e["pairs"][0][1]["base"], sc["scenario"])),
+            step = {"model": sc["model"], "scenario": sc["label"], "metric": sc.get("metric") or metric}
+            entry = next((e for e in entries if e["pairs"] and same_scenario(e["pairs"][0][1]["base"], sc)),
                          None)  # fmt: skip
             name = sc.get("metric") or metric
             m = next((m for m in entry["metrics"] if m["name"] == name), None) if entry else None
@@ -232,10 +238,78 @@ def unit(column: str) -> str:
     return parts[-1] if len(parts) > 1 and parts[-1] in ("ms", "s", "mb") else "value"
 
 
-def same_scenario(row: dict, config: dict) -> bool:
-    """Whether a result row ran this harness config: the attention, compiled or not (and the compile mode when the
-    config names one), continuous batching, kernelize. A PR bench runs compiled and uncompiled scenarios of the same
-    attention side by side, so the attention alone does not tell them apart."""
+def kind(sc: dict) -> str:
+    """generation (the harness on one GPU), parallel (the harness under torchrun: TP and/or PP), serve, processors."""
+    if sc.get("bench"):  # set by the dashboard's snapshot (a job's own "kind" is pr or bisect)
+        return sc["bench"]
+    return "serve" if sc.get("serve") else "processors" if sc.get("processors") else "generation"
+
+
+def group_key(sc: dict) -> tuple:
+    """Scenarios one `tperf ab` runs together: same model, bench arguments and launch. Every processor scenario goes
+    in one run (each names its own checkpoint)."""
+    k = kind(sc)
+    if k == "processors":
+        return (k,)
+    if k == "serve":
+        return (k, sc["model"], sc["serve"])
+    return (k, sc["model"], sc.get("bench_args") or "", int(sc.get("tp") or 1))
+
+
+def tp_gpus(tp: int, numa_map: list[int] | None = None) -> str:
+    """GPU groups for a TP-sized A/B: TP_GPUS, else two groups of `tp` GPUs, each on one NUMA node, or one group (the
+    sides in turn) when the box has fewer GPUs. ValueError when it has fewer than `tp`."""
+    if os.environ.get("TP_GPUS"):
+        return os.environ["TP_GPUS"]
+    if numa_map is None:
+        numa_map = [int(n) for n in (os.environ.get("GPU_NUMA_MAP") or "0 0 0 0 1 1 1 1").split()]
+    groups: list[str] = []
+    by_node: dict[int, list[int]] = {}
+    for gpu, node in enumerate(numa_map):
+        by_node.setdefault(node, []).append(gpu)
+    for gpus in by_node.values():
+        for i in range(0, len(gpus) - tp + 1, tp):
+            groups.append(",".join(str(g) for g in gpus[i : i + tp]))
+    if not groups:
+        raise ValueError(f"this box has no {tp} GPUs on one NUMA node")
+    # one group per node first, so the two sides share no node when the box has two
+    nodes = {numa_map[int(g.split(",")[0])] for g in groups}
+    if len(nodes) > 1:
+        first = {}
+        for g in groups:
+            first.setdefault(numa_map[int(g.split(",")[0])], g)
+        groups = list(first.values())
+    return " ".join(groups[:2])
+
+
+def group_spec(scs: list[dict]) -> dict:
+    """scenario_env's settings for one group of a PR bench."""
+    sc = scs[0]
+    k = kind(sc)
+    if k == "processors":
+        return {"model": sc["model"], "processors": [s["processors"] for s in scs]}
+    if k == "serve":
+        return {"model": sc["model"], "serve": sc["serve"]}
+    spec = {"model": sc["model"], "bench_args": sc.get("bench_args") or "", "scenarios": [s["scenario"] for s in scs]}
+    if k == "parallel":
+        tp = int(sc.get("tp") or 2)
+        spec.update(tp=tp, gpus=tp_gpus(tp))
+    return spec
+
+
+def same_scenario(row: dict, sc: dict) -> bool:
+    """Whether a result row ran this PR bench scenario. A serve or processors scenario by its name; a harness config by
+    the attention, compiled or not (and the compile mode when the config names one), continuous batching, kernelize
+    and pipeline stages. A PR bench runs compiled and uncompiled scenarios of the same attention side by side, so the
+    attention alone does not tell them apart."""
+    k = kind(sc)
+    if k == "serve":
+        return row.get("scenario") == f"serve:{sc['serve']}"
+    if k == "processors":
+        return row.get("scenario") == f"processors:{sc.get('name') or ''}"
+    config = sc.get("scenario") or {}
+    if (row.get("pp_size") or 1) != (config.get("pp_size") or 1):
+        return False
     if row.get("attn_implementation") != config.get("attn_implementation"):
         return False
     if "compile_kwargs" in config:
@@ -250,24 +324,35 @@ def same_scenario(row: dict, config: dict) -> bool:
 
 
 class scenario_env:
-    """MODEL, SCENARIOS (a one-line jsonl) and BENCH_ARGS for one scenario, restored afterwards."""
+    """`tperf ab`'s environment for one scenario or group, restored afterwards: MODEL, then SCENARIOS (a jsonl of
+    harness configs) and BENCH_ARGS, with TP and GPUS for a parallel one; SERVE for a serve scenario; PROCESSORS (a
+    jsonl of tperf.processors.bench scenarios, no profile) for processor ones."""
 
-    KEYS = ("MODEL", "SCENARIOS", "BENCH_ARGS")
+    KEYS = ("MODEL", "SCENARIOS", "BENCH_ARGS", "TP", "GPUS", "SERVE", "PROCESSORS", "PROFILE")
 
     def __init__(self, sc: dict):
         self.sc = sc
 
     def __enter__(self):
+        lines = self.sc.get("processors") or self.sc.get("scenarios") or [self.sc.get("scenario") or {}]
         with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
-            for config in self.sc.get("scenarios") or [self.sc["scenario"]]:
+            for config in lines:
                 f.write(json.dumps(config) + "\n")
             self.path = f.name
         self.saved = {k: os.environ.get(k) for k in self.KEYS}
-        os.environ.update(MODEL=self.sc["model"], SCENARIOS=self.path)
-        if self.sc.get("bench_args"):
-            os.environ["BENCH_ARGS"] = self.sc["bench_args"]
+        for k in ("SCENARIOS", "BENCH_ARGS", "TP", "SERVE", "PROCESSORS"):
+            os.environ.pop(k, None)
+        os.environ["MODEL"] = self.sc["model"]
+        if self.sc.get("serve"):
+            os.environ["SERVE"] = self.sc["serve"]
+        elif self.sc.get("processors"):
+            os.environ.update(PROCESSORS=self.path, PROFILE="0")
         else:
-            os.environ.pop("BENCH_ARGS", None)
+            os.environ["SCENARIOS"] = self.path
+            if self.sc.get("bench_args"):
+                os.environ["BENCH_ARGS"] = self.sc["bench_args"]
+        if int(self.sc.get("tp") or 1) > 1:
+            os.environ.update(TP=str(self.sc["tp"]), GPUS=self.sc.get("gpus") or tp_gpus(int(self.sc["tp"])))
 
     def __exit__(self, *exc):
         os.unlink(self.path)
@@ -292,35 +377,29 @@ def run(job: dict) -> None:
 
     job_id = str(job["id"])
     log(f"Job {job_id}: {job['model']} {job['good'][:10]}..{job['bad'][:10]}")
-    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
-        f.write(json.dumps(job["scenario"]) + "\n")
-        scenarios = f.name
-    saved = {k: os.environ.get(k) for k in ("MODEL", "SCENARIOS", "BENCH_ARGS")}
-    os.environ.update(MODEL=job["model"], SCENARIOS=scenarios)
-    if job.get("bench_args"):
-        os.environ["BENCH_ARGS"] = job["bench_args"]
+    spec = {"model": job["model"], "bench_args": job.get("bench_args") or "", "scenario": job.get("scenario")}
+    if kind(job) == "parallel":
+        spec.update(tp=int(job.get("tp") or 2))
+    elif kind(job) == "serve":
+        spec["serve"] = job["serve"]
+    elif kind(job) == "processors":
+        spec["processors"] = [job["processors"]]
     try:
-        data, _ = run_job(
-            job["good"],
-            job["bad"],
-            job.get("metric") or "e2e",
-            int(job.get("rounds") or 4),
-            float(job.get("min_change") or 1.0),
-            float(job["expected"]) if job.get("expected") is not None else None,
-            lambda step: report(job_id, {"kind": "step", "step": asdict(step)}),
-        )
+        with scenario_env(spec):
+            data, _ = run_job(
+                job["good"],
+                job["bad"],
+                job.get("metric") or "e2e",
+                int(job.get("rounds") or 4),
+                float(job.get("min_change") or 1.0),
+                float(job["expected"]) if job.get("expected") is not None else None,
+                lambda step: report(job_id, {"kind": "step", "step": asdict(step)}),
+            )
         report(job_id, {"kind": "done", "result": data})
     except (Exception, SystemExit) as e:  # noqa: BLE001 -- die() exits; a job must still end
         reason = str(e) if isinstance(e, SystemExit) else f"{type(e).__name__}: {e}"
         traceback.print_exc()
         report(job_id, {"kind": "done", "result": {"state": "failed", "reason": reason or "the worker stopped"}})
-    finally:
-        os.unlink(scenarios)
-        for k, v in saved.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
 
 
 def poll_once() -> bool:

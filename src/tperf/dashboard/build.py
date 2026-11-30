@@ -25,7 +25,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from tperf.ab.compare import analyze
-from tperf.common.record import series_key
+from tperf.common.record import series_key, world_size
 
 
 HERE = Path(__file__).resolve().parent  # template.html
@@ -130,6 +130,8 @@ def scenario_label(row: dict) -> str:
         parts.append("continuous batching")
     if row.get("tp"):
         parts.append("tensor parallel")
+    if (row.get("pp_size") or 1) > 1:
+        parts.append(f"pipeline parallel ({row['pp_size']} stages)")
     shape = f"b{row['batch_size']} · {row['sequence_length']}+{row['num_tokens_to_generate']} tokens"
     return " + ".join(parts) + " · " + shape
 
@@ -222,16 +224,21 @@ def main_series(rows: list[dict]) -> list[dict]:
 
 def bisect_job(row: dict) -> dict | None:
     """What `tperf bisect worker` needs to rerun this series' one scenario: its harness config and the bench arguments
-    without the suite's own scenario selection (--config-file, --level). None for what the bisect cannot rerun."""
-    if row.get("tp") or (row.get("scenario") or "").startswith("serve:") or not row.get("bench_args"):
+    without the suite's own scenario selection (--config-file, --level) or launch (--enable-tp, --nproc-per-node: the
+    worker launches it under torchrun from "tp", the GPU count, as `tperf ab` does with TP). A serve scenario is
+    {"serve": <name in serve-multiturn.jsonl>}. None for what the bisect cannot rerun."""
+    scenario = row.get("scenario") or ""
+    if scenario.startswith("serve:"):
+        return {"serve": scenario.removeprefix("serve:"), "bench": "serve"}
+    if not row.get("bench_args"):
         return None
     args, skip = [], False
     for token in row["bench_args"].split():
         if skip:
             skip = False
-        elif token in ("--config-file", "--level"):
+        elif token in ("--config-file", "--level", "--nproc-per-node"):
             skip = True
-        else:
+        elif token != "--enable-tp":
             args.append(token)
     config: dict = {"attn_implementation": row.get("attn_implementation")}
     if row.get("compile_mode") is not None:
@@ -240,7 +247,23 @@ def bisect_job(row: dict) -> dict | None:
         config["continuous_batching"] = True
     if row.get("kernelize"):
         config["kernelize"] = True
-    return {"bench_args": " ".join(args), "config": config}
+    if (row.get("pp_size") or 1) > 1:
+        config["pp_size"] = row["pp_size"]
+    job = {"bench_args": " ".join(args), "config": config}
+    world = world_size(row["bench_args"])
+    if row.get("tp") or world > 1 or (row.get("pp_size") or 1) > 1:
+        # TP rows published before the daily run recorded --nproc-per-node all came from its two-GPU suite
+        job.update(bench="parallel", tp=world if world > 1 else 2)
+    return job
+
+
+PROCESSOR_KEYS = ("model", "inputs", "batch", "backend", "component", "stage", "threads")
+
+
+def processor_job(row: dict) -> dict:
+    """What a PR bench needs to rerun one tperf.processors.bench scenario: its scenarios.jsonl line."""
+    line = {k: row[k] for k in PROCESSOR_KEYS if row.get(k) is not None}
+    return {"bench": "processors", "processors": line, "name": row["name"]}
 
 
 def every_day(series: list[dict]) -> list[dict]:
@@ -316,6 +339,7 @@ def processor_series(rows: list[dict]) -> list[dict]:
                 "group": "Multimodal processors (CPU)" if stage == "processor" else "Multimodal encoders (GPU, bf16)",
                 "metric": "time",
                 "suite": "processors",
+                "bisect": processor_job(srows[-1]),
                 "model": r0["model"],
                 "scenario": " · ".join(parts),
                 "gpu": where,

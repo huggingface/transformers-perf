@@ -72,7 +72,8 @@ SUITES = {
         "-w 5 -i 6 -b 1 -s 448 -n 128",
         D / "scenarios/sliding-window.jsonl",
     ),
-    # Tensor parallel decode: eager (an all-reduce launched from Python per layer) and compiled (CUDA graphs)
+    # Tensor parallel decode: eager (an all-reduce launched from Python per layer) and compiled (CUDA graphs), and
+    # pipeline parallel decode over the same two GPUs (pp_size 2: one stage per GPU, activations sent between them)
     "llama2-7b-tp2": ("0,1", "meta-llama/Llama-2-7b-hf", "-w 5 -i 10 -b 1 -s 128 -n 64", D / "scenarios/tp.jsonl"),
 }
 NCCL_ENV = {"NCCL_CUMEM_HOST_ENABLE": "0"}  # see `tperf baselines p2p`
@@ -211,7 +212,7 @@ class Daily:
         io = dict(cwd=d, env=env, stdout=logf, stderr=subprocess.STDOUT)
         manifest = subprocess.run(
             argv(*module("common.record"), "manifest", "--out", d / "manifest.json", "--gpu", gpu,
-             "--cpus", cpus, "--numa-node", node, "--model", model, "--bench-args", f"{args} {shlex.join(scen_arg)}",
+             "--cpus", cpus, "--numa-node", node, "--model", model, "--bench-args", f"{args} {shlex.join(scen_arg)}" + (f" --enable-tp --nproc-per-node {tp}" if tp > 1 else ""),
              "--group", f"{self.stamp}-{LABEL_PREFIX}-{s}", "--run", i, "--label", f"{LABEL_PREFIX}-{s}"),
             **io,
         )  # fmt: skip
