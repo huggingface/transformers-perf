@@ -23,7 +23,7 @@ from pathlib import Path
 NVBANDWIDTH_TAG = "v0.10.0"
 TORCH_VERSION = "2.15.0"
 TF_COMMIT = os.environ.get("TF_COMMIT") or "41f9d3992023970fb5a463e70d56232506c80fbc"  # transformers main, 2026-11-13
-KERNELS_VERSION = "0.18.2"
+KERNELS_VERSION = "0.19.1"
 CUDA_PKG = "cuda-toolkit-13-1"
 PREFIX = Path("/opt/bench")
 OWNER = os.environ.get("SUDO_USER") or "ubuntu"
@@ -143,7 +143,10 @@ def main() -> None:
         log("Installing py-spy")
         pipv("py-spy")
     # kernels: lets harness run flash_attention_2 (kernel fetched from the Hub on first use)
-    # and the kernelized scenarios. transformers at TF_COMMIT requires kernels>=0.18.2,<0.19.
+    # and the kernelized scenarios. The daily runs latest main, which since huggingface/transformers#47773 (2026-11-28)
+    # loads every model with kernels on by default and requires kernels>=0.19.1,<0.20: with an older one,
+    # from_pretrained raises unless it is passed use_kernels=False (the harness does; `transformers serve` does not).
+    # Commits before #47773 accept >=0.18.2,<0.19 only, so a bisect or A/B across it runs them without hub kernels.
     kernels_ok = f"import importlib.metadata as m, sys; sys.exit(m.version('kernels') != '{KERNELS_VERSION}')"
     if not succeeds(tbv2_py, "-c", kernels_ok):
         log(f"Installing kernels {KERNELS_VERSION}")
