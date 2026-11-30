@@ -208,6 +208,9 @@ def test_a_pr_bench_tells_pipeline_parallel_serve_and_processor_scenarios_apart(
     assert not worker.same_scenario({"scenario": "serve:other"}, serve)
     proc = {"bench": "processors", "processors": {"model": "m"}, "name": "p1", "model": "m", "label": "l"}
     assert worker.same_scenario({"scenario": "processors:p1"}, proc)
+    proc8 = proc | {"name": "whisper-audio-30s-b8-processor-t8"}
+    assert worker.same_scenario({"scenario": "processors:whisper-audio-30s-b8-processor-t6"}, proc8)
+    assert not worker.same_scenario({"scenario": "processors:whisper-audio-30s-b8-processor-encoder-t6"}, proc8)
     assert not worker.same_scenario({"scenario": "processors:p2"}, proc)
 
 
@@ -235,6 +238,16 @@ def test_tp_gpu_groups_follow_the_box(monkeypatch):
     assert worker.tp_gpus(2, [0, 0, 0, 0]) == "2,3 0,1"
 
 
+def test_tp_cores_per_rank_fit_one_node(monkeypatch):
+    monkeypatch.delenv("TP_NCORES", raising=False)
+    monkeypatch.setenv("NCORES", "6")
+    assert worker.tp_ncores(2, node_cores=24) == 5  # g5.12xlarge: 2 sides x 2 ranks x 5 + the skipped core
+    assert worker.tp_ncores(2, node_cores=48) == 6  # NCORES when it fits
+    assert worker.tp_ncores(2, sides=1, node_cores=24) == 6
+    monkeypatch.setenv("TP_NCORES", "4")
+    assert worker.tp_ncores(2, node_cores=24) == 4
+
+
 def test_scenario_env_sets_the_ab_launch(monkeypatch):
     import os
 
@@ -242,8 +255,9 @@ def test_scenario_env_sets_the_ab_launch(monkeypatch):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("SERVE", "left-over")
     with worker.scenario_env(
-        {"model": "m", "bench_args": "-n 64", "scenarios": [{"a": 1}], "tp": 2, "gpus": "0,1 2,3"}
+        {"model": "m", "bench_args": "-n 64", "scenarios": [{"a": 1}], "tp": 2, "gpus": "0,1 2,3", "ncores": 5}
     ):
+        assert os.environ["NCORES"] == "5"
         assert (os.environ["TP"], os.environ["GPUS"], os.environ["BENCH_ARGS"]) == ("2", "0,1 2,3", "-n 64")
         assert "SERVE" not in os.environ and open(os.environ["SCENARIOS"]).read() == '{"a": 1}\n'
     assert os.environ["SERVE"] == "left-over" and "TP" not in os.environ

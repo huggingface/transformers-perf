@@ -31,6 +31,8 @@ Environment:
   DAILY_STATE         file holding the date of the last daily run started here (default: daily-last)
   BISECT_BOX          this box's name, for the logs (the dashboard knows the box from the token)
   GPUS                the two GPUs of each A/B (default "1 5": not the daily suites' GPUs 0 and 4)
+  TP_NCORES           cores per rank of a parallel scenario's A/B (default: NCORES, lowered so both sides' ranks fit
+                      on one NUMA node: g5.12xlarge's 24 cores give 5 per rank at TP2)
   TP_GPUS             the two GPU groups of a tensor/pipeline parallel scenario's A/B, e.g. "0,1 2,3" (default: from
                       GPU_NUMA_MAP, two GPUs of one NUMA node per side; one group on a two-GPU box, the sides in turn)
 """
@@ -282,6 +284,26 @@ def tp_gpus(tp: int, numa_map: list[int] | None = None) -> str:
     return " ".join(groups[:2])
 
 
+def tp_ncores(tp: int, sides: int = 2, node_cores: int | None = None) -> int:
+    """Cores per rank for a TP-sized A/B: TP_NCORES, else NCORES capped so sides x tp ranks fit on one node's
+    physical cores (`tperf ab` skips each node's first core)."""
+    if os.environ.get("TP_NCORES"):
+        return int(os.environ["TP_NCORES"])
+    ncores = int(os.environ.get("NCORES") or 8)
+    if node_cores is None:
+        try:
+            out = subprocess.run(["lscpu", "-p=CORE,NODE"], text=True, capture_output=True).stdout
+        except OSError:  # not on the bench host (no lscpu): keep NCORES
+            out = ""
+        per_node: dict[str, set[str]] = {}
+        for line in out.splitlines():
+            if line and not line.startswith("#"):
+                core, node = line.split(",")[:2]
+                per_node.setdefault(node, set()).add(core)
+        node_cores = min((len(c) for c in per_node.values()), default=ncores * sides * tp + 1)
+    return max(1, min(ncores, (node_cores - 1) // (sides * tp)))
+
+
 def group_spec(scs: list[dict]) -> dict:
     """scenario_env's settings for one group of a PR bench."""
     sc = scs[0]
@@ -293,7 +315,8 @@ def group_spec(scs: list[dict]) -> dict:
     spec = {"model": sc["model"], "bench_args": sc.get("bench_args") or "", "scenarios": [s["scenario"] for s in scs]}
     if k == "parallel":
         tp = int(sc.get("tp") or 2)
-        spec.update(tp=tp, gpus=tp_gpus(tp))
+        gpus = tp_gpus(tp)
+        spec.update(tp=tp, gpus=gpus, ncores=tp_ncores(tp, sides=2 if " " in gpus else 1))
     return spec
 
 
@@ -305,8 +328,10 @@ def same_scenario(row: dict, sc: dict) -> bool:
     k = kind(sc)
     if k == "serve":
         return row.get("scenario") == f"serve:{sc['serve']}"
-    if k == "processors":
-        return row.get("scenario") == f"processors:{sc.get('name') or ''}"
+    if k == "processors":  # by name, whatever thread count each run had (the A/B's is NCORES): `...-t<threads>`
+        return re.sub(r"-t\d+$", "", row.get("scenario") or "") == re.sub(
+            r"-t\d+$", "", f"processors:{sc.get('name')}"
+        )
     config = sc.get("scenario") or {}
     if (row.get("pp_size") or 1) != (config.get("pp_size") or 1):
         return False
@@ -328,7 +353,7 @@ class scenario_env:
     harness configs) and BENCH_ARGS, with TP and GPUS for a parallel one; SERVE for a serve scenario; PROCESSORS (a
     jsonl of tperf.processors.bench scenarios, no profile) for processor ones."""
 
-    KEYS = ("MODEL", "SCENARIOS", "BENCH_ARGS", "TP", "GPUS", "SERVE", "PROCESSORS", "PROFILE")
+    KEYS = ("MODEL", "SCENARIOS", "BENCH_ARGS", "TP", "GPUS", "SERVE", "PROCESSORS", "PROFILE", "NCORES")
 
     def __init__(self, sc: dict):
         self.sc = sc
@@ -353,6 +378,7 @@ class scenario_env:
                 os.environ["BENCH_ARGS"] = self.sc["bench_args"]
         if int(self.sc.get("tp") or 1) > 1:
             os.environ.update(TP=str(self.sc["tp"]), GPUS=self.sc.get("gpus") or tp_gpus(int(self.sc["tp"])))
+            os.environ["NCORES"] = str(self.sc.get("ncores") or tp_ncores(int(self.sc["tp"])))
 
     def __exit__(self, *exc):
         os.unlink(self.path)
