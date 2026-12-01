@@ -170,6 +170,33 @@ def irq_affinity(hk, gpu_map):
         i += 1
 
 
+def cache_disk(mount, label, owner):
+    """Mount the local NVMe instance-store disk at `mount` for HF_HOME. An instance stop/start hands back a blank disk
+    (the fstab line, nofail, then mounts nothing and `mount` is an empty root-owned directory): format it again."""
+    if subprocess.run(["mountpoint", "-q", mount]).returncode == 0:
+        return
+    dev = subprocess.run(["blkid", "-L", label], stdout=subprocess.PIPE, text=True).stdout.strip()
+    if not dev:
+        disks = subprocess.run(["lsblk", "-dnpo", "NAME,MODEL"], stdout=subprocess.PIPE, text=True).stdout
+        dev = next((x.split()[0] for x in disks.splitlines() if "Instance Storage" in x), "")
+        if not dev:
+            return
+        fs = subprocess.run(["lsblk", "-no", "FSTYPE,PARTTYPE", dev], stdout=subprocess.PIPE, text=True).stdout
+        if fs.split():
+            return  # not blank: never format a disk that holds something
+        subprocess.run(["mkfs.xfs", "-q", "-L", label, dev], check=True)
+    os.makedirs(mount, exist_ok=True)
+    subprocess.run(["mount", "-o", "noatime", dev, mount], check=True)
+    subprocess.run(["chown", f"{owner}:{owner}", mount], check=True)
+
+
+def best_effort_call(fn, *args):
+    try:
+        fn(*args)
+    except (OSError, subprocess.CalledProcessError) as e:
+        print(f"bench-tuning: {fn.__name__} failed: {e}")
+
+
 def best_effort(args):
     try:
         subprocess.run(args)
@@ -467,8 +494,8 @@ def apply_storage() -> None:
     """Mount one local NVMe instance-store disk at CACHE_MOUNT for HF_HOME (model downloads).
 
     A single disk, not RAID0: mdadm would bring its own monitor daemon and periodic check timers.
-    Instance-store data is lost on instance stop/start (not on reboot); the disk is reformatted
-    by the next "apply" in that case.
+    Instance-store data is lost on instance stop/start (not on reboot); bench-tuning.service formats and mounts the
+    blank disk again at boot (BOOT_CODE's cache_disk).
     """
     if CACHE_MOUNT == "none":
         return
@@ -730,6 +757,9 @@ def apply_boot_unit(hk: dict[str, str], clocks: tuple[str, str] | None) -> None:
     Install a oneshot unit that re-applies them at boot, so a rebooted box is never half-tuned."""
     log(f"Installing {BOOT_UNIT} (re-applies runtime settings at boot)")
     calls = [f"irq_affinity({hk!r}, {GPU_NUMA_MAP.split()!r})", "quiet_memory(check=False)"]
+    if CACHE_MOUNT != "none":  # after a stop/start the instance-store disk is blank
+        owner = os.environ.get("SUDO_USER") or "ubuntu"
+        calls.append(f"best_effort_call(cache_disk, {CACHE_MOUNT!r}, {CACHE_LABEL!r}, {owner!r})")
     if not KEEP_CSTATES:
         calls.append("disable_deep_cstates(check=False)")
     if clocks:

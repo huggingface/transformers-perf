@@ -63,7 +63,8 @@ MEMORY_PROFILE = os.environ.get("MEMORY_PROFILE", "1") != "0"
 PROC_PYTHONPATH_EXTRA = "/opt/bench/proc-deps"  # torchvision and Pillow, not in the tbv2-venv
 
 # suite name -> (GPU, or GPU group for tensor parallelism, model, bench args, scenarios file or None for --level 1).
-# The single-GPU suites run at the same time; a suite with a GPU group (TP) runs alone after them.
+# Single-GPU suites on different GPUs run at the same time; suites sharing a GPU (a one-GPU box) take turns; a suite
+# with a GPU group (TP) runs alone after them.
 SUITES = {
     "llama2-7b": ("0", "meta-llama/Llama-2-7b-hf", "-w 5 -i 10 -b 1 -s 128 -n 64", None),
     "gemma3-1b-sliding": (
@@ -75,7 +76,14 @@ SUITES = {
     # Tensor parallel decode: eager (an all-reduce launched from Python per layer) and compiled (CUDA graphs), and
     # pipeline parallel decode over the same two GPUs (pp_size 2: one stage per GPU, activations sent between them)
     "llama2-7b-tp2": ("0,1", "meta-llama/Llama-2-7b-hf", "-w 5 -i 10 -b 1 -s 128 -n 64", D / "scenarios/tp.jsonl"),
+    # FP8 decode (fine-grained FP8 kernels: Triton on sm_120, DeepGEMM is sm90/sm100 only) and its bf16 twin, for a box
+    # whose GPU runs FP8 (sm >= 8.9; an A10G dequantizes to bf16 while loading). NVFP4 is left out: its sm_120 kernel
+    # fails for M > 1 (prefill), see kernels-community/nvfp4-gemm.
+    "qwen3-1.7b-fp8": ("0", "Qwen/Qwen3-1.7B-FP8", "-w 5 -i 10 -b 1 -s 128 -n 64", D / "scenarios/fp8.jsonl"),
+    "qwen3-1.7b": ("0", "Qwen/Qwen3-1.7B", "-w 5 -i 10 -b 1 -s 128 -n 64", D / "scenarios/fp8.jsonl"),
 }
+# Suites a box runs only when DAILY_SUITES names them (the FP8 pair needs an FP8 GPU)
+OPT_IN = {"qwen3-1.7b-fp8", "qwen3-1.7b"}
 NCCL_ENV = {"NCCL_CUMEM_HOST_ENABLE": "0"}  # see `tperf baselines p2p`
 
 # serve suite name -> (gpu, model, scenario name in scenarios/serve-multiturn.jsonl)
@@ -143,6 +151,26 @@ def cpus_for(node: int, slot: int = 0, cores: int = 0) -> str:
 
 def node_of(gpus: str) -> int:
     return GPU_NUMA_MAP[int(gpus.split(",")[0])]
+
+
+def gpu_batches(suites: list[str], table: dict) -> list[list[str]]:
+    """Suites that run at the same time: single-GPU suites on distinct GPUs together (a suite sharing a GPU with one
+    already in a batch goes to the next batch), then each TP suite alone."""
+    batches: list[list[str]] = []
+    for s in [s for s in suites if "," not in table[s][0]]:
+        batch = next((b for b in batches if all(table[o][0] != table[s][0] for o in b)), None)
+        if batch is None:
+            batches.append([s])
+        else:
+            batch.append(s)
+    return batches + [[s] for s in suites if "," in table[s][0]]
+
+
+def default_suites() -> list[str]:
+    """DAILY_SUITES (this box's, from /opt/bench/tperf.env), else every suite but the opt-in ones."""
+    if os.environ.get("DAILY_SUITES"):
+        return os.environ["DAILY_SUITES"].split()
+    return [*(s for s in SUITES if s not in OPT_IN), *SERVE_SUITES, "processors"]
 
 
 def slots(suites: list[str], table: dict) -> dict[str, int]:
@@ -237,10 +265,9 @@ class Daily:
         return proc, cc
 
     def run_gpu_suites(self, suites: list[str]) -> bool:
-        """The single-GPU suites at the same time (each on its own cores), then each TP suite alone, RUNS times."""
-        together = [s for s in suites if "," not in SUITES[s][0]]
-        batches = ([together] if together else []) + [[s] for s in suites if s not in together]
-        return all([self.run_batch(b) for b in batches])
+        """Each batch of gpu_batches RUNS times: single-GPU suites on distinct GPUs at the same time (each on its own
+        cores), suites sharing a GPU in turn, then each TP suite alone."""
+        return all([self.run_batch(b) for b in gpu_batches(suites, SUITES)])
 
     def run_batch(self, suites: list[str]) -> bool:
         ok = True
@@ -260,9 +287,13 @@ class Daily:
         return ok
 
     def run_memory_profiles(self, suites: list[str]) -> None:
-        """One memory profile per suite, each on its suite's GPU, all at once, then published. Informative only."""
+        """One memory profile per suite, each on its suite's GPU, at once when their GPUs differ, then published.
+        Informative only."""
+        for batch in gpu_batches([s for s in suites if "," not in SUITES[s][0]], SUITES):  # no TP profile
+            self.run_memory_batch(batch)
+
+    def run_memory_batch(self, suites: list[str]) -> None:
         procs = []
-        suites = [s for s in suites if "," not in SUITES[s][0]]  # no TP profile
         slot = slots(suites, SUITES)
         for s in suites:
             gpu, model, args, scen = SUITES[s]
@@ -436,9 +467,11 @@ for m in {{s['model'] for s in scenarios if s.get('stage', 'processor') != 'proc
         for model in dict.fromkeys([*(SUITES[s][1] for s in gpu_suites), *(SERVE_SUITES[s][1] for s in serve_suites)]):
             subprocess.run(["/opt/bench/tbv2-venv/bin/hf", "download", model], check=True, stdout=subprocess.DEVNULL)
 
-        together = any("," not in SUITES[s][0] for s in gpu_suites)
-        batches = int(together) + sum("," in SUITES[s][0] for s in gpu_suites)
-        stages = RUNS * batches + RUNS * len(serve_suites) + (RUNS if "processors" in suites else 0)
+        stages = (
+            RUNS * len(gpu_batches(gpu_suites, SUITES))
+            + RUNS * len(serve_suites)
+            + (RUNS if "processors" in suites else 0)
+        )
         stages += 1 + (1 if MEMORY_PROFILE and (gpu_suites or serve_suites) else 0)  # publishing, profiles
         print(f"stages {stages}", flush=True)
         ok = self.run_gpu_suites(gpu_suites) if gpu_suites else True
@@ -482,9 +515,9 @@ for m in {{s['model'] for s in scenarios if s.get('stage', 'processor') != 'proc
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("suites", nargs="*", help=f"default: {' '.join([*SUITES, *SERVE_SUITES])} processors")
+    p.add_argument("suites", nargs="*", help=f"default: DAILY_SUITES, else {' '.join(default_suites())}")
     a = p.parse_args(argv)
-    suites = a.suites or [*SUITES, *SERVE_SUITES, "processors"]
+    suites = a.suites or default_suites()
     unknown = [s for s in suites if s != "processors" and s not in SUITES and s not in SERVE_SUITES]
     if unknown:
         p.error(f"unknown suite(s): {' '.join(unknown)}")

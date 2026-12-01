@@ -9,7 +9,8 @@ Usage: tperf deploy            # copy tooling, install bench-daily.timer (03:00 
 
 This box's layout, from your environment when set, goes to /opt/bench/tperf.env with the publishing settings, so the
 daily run, the worker and its A/Bs all read it: GPU_NUMA_MAP, SUITE_GPUS (the daily suites' GPUs, see
-tperf.daily.main), GPUS (the worker's A/B GPUs; one GPU runs the sides in turn), NCORES. A redeploy without them
+tperf.daily.main), GPUS (the worker's A/B GPUs; one GPU runs the sides in turn), NCORES, DAILY_SUITES (the daily
+suites this box runs, default all but the opt-in FP8 pair). A redeploy without them
 keeps the ones already there. E.g. a 4-GPU, one-node box:
   GPU_NUMA_MAP="0 0 0 0" SUITE_GPUS="gemma3-1b-sliding=1 serve-qwen3-1.7b=1 llama2-7b-tp2=2,3" GPUS="2 3" \
     tperf deploy --bisect-worker --box g5-12xl
@@ -48,7 +49,13 @@ from tperf.common.benchlib import (
 # Options of tperf/host/prepare.py and tperf/host/install.py, passed on to the host when set here
 TUNE_OPTIONS = ["KEEP_SSM", "KEEP_CSTATES", "NVIDIA_DRIVER", "CACHE_MOUNT", "GPU_NUMA_MAP", "GPU_SM_CLOCK"]
 INSTALL_OPTIONS = ["TF_COMMIT"]
-BOX_OPTIONS = ["GPU_NUMA_MAP", "SUITE_GPUS", "GPUS", "NCORES"]  # this box's layout, kept in /opt/bench/tperf.env
+BOX_OPTIONS = [
+    "GPU_NUMA_MAP",
+    "SUITE_GPUS",
+    "GPUS",
+    "NCORES",
+    "DAILY_SUITES",
+]  # this box's layout, kept in /opt/bench/tperf.env
 
 
 def main(argv: list[str] | None = None) -> None:

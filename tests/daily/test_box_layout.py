@@ -45,3 +45,24 @@ def test_cpus_for_slots_do_not_overlap(monkeypatch):
     assert daily.cpus_for(0, 0, 16) == ",".join(str(c) for c in range(1, 17))
     with pytest.raises(SystemExit):
         daily.cpus_for(0, 2, 8)  # 1 + 24 cores needed, 23 left after housekeeping
+
+
+def test_suites_sharing_a_gpu_take_turns(suites):
+    daily.box_gpus("llama2-7b=0 gemma3-1b-sliding=0")  # a one-GPU box
+    one_gpu = ["llama2-7b", "gemma3-1b-sliding", "qwen3-1.7b-fp8", "qwen3-1.7b"]
+    assert daily.gpu_batches(one_gpu, daily.SUITES) == [[s] for s in one_gpu]
+
+
+def test_suites_on_distinct_gpus_run_together_and_tp_alone(suites):
+    daily.box_gpus("llama2-7b=0 gemma3-1b-sliding=1 llama2-7b-tp2=2,3")
+    assert daily.gpu_batches(["llama2-7b", "gemma3-1b-sliding", "llama2-7b-tp2"], daily.SUITES) == [
+        ["llama2-7b", "gemma3-1b-sliding"],
+        ["llama2-7b-tp2"],
+    ]
+
+
+def test_daily_suites_pick_this_boxs_suites(monkeypatch):
+    monkeypatch.delenv("DAILY_SUITES", raising=False)
+    assert "qwen3-1.7b-fp8" not in daily.default_suites() and "llama2-7b-tp2" in daily.default_suites()
+    monkeypatch.setenv("DAILY_SUITES", "llama2-7b qwen3-1.7b-fp8 serve-qwen3-1.7b")
+    assert daily.default_suites() == ["llama2-7b", "qwen3-1.7b-fp8", "serve-qwen3-1.7b"]
