@@ -20,6 +20,9 @@ Environment:
   BENCH_ARGS    tperf.harness.run_benchmarks arguments (default: -w 5 -i 10 -b 1 -s 128 -n 64). A PR changes the
                 cost of prefill and/or of each decode step, so a few dozen decode steps show it as well as hundreds:
                 raise -n only when the change needs a longer sequence (e.g. crossing a sliding window)
+  PR_HEAD       the PR's head commit, when the caller knows it (the bisect worker: the dashboard read it when the
+                bench was queued). The PR is then not read from the GitHub API (60 requests/hour per IP without a
+                token): pull/<n>/head is fetched and must contain that commit, and the PR is taken as open
   BASE          commit to compare against (default: the merge base of the PR with main, so the only
                 difference between the sides is the PR's diff; for a merged PR, head is the commit it was
                 merged as and base is its parent, i.e. main right before the merge)
@@ -62,6 +65,7 @@ import argparse
 import contextlib
 import glob
 import json
+import re
 import os
 import shlex
 import shutil
@@ -193,6 +197,17 @@ def pr_info(pr: str) -> dict:
         die(f"cannot read PR #{pr} from the GitHub API: {e}")
 
 
+def pr_state(pr: str) -> dict:
+    """pr_info's fields this script reads (merged, merge_commit_sha, head.sha): from PR_HEAD when set (no API call),
+    else from the GitHub API."""
+    head = os.environ.get("PR_HEAD", "")
+    if head:
+        if not re.fullmatch(r"[0-9a-f]{40}", head):
+            die(f"PR_HEAD must be a full commit sha, got {head!r}")
+        return {"merged": False, "merge_commit_sha": None, "head": {"sha": head}}
+    return pr_info(pr)
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("pr", help="PR number, or `main`")
@@ -265,7 +280,7 @@ def main(argv: list[str] | None = None) -> None:
         if head_patches:
             name = os.path.basename(head_patches[0]).removesuffix(".patch")
     else:
-        info = pr_info(pr)
+        info = pr_state(pr)
         if info["merged"]:
             # Merged PR: the commit it landed as on main, against main right before it (its first parent)
             head_sha = info["merge_commit_sha"]

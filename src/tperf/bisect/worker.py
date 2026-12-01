@@ -159,17 +159,20 @@ def report(job_id: str, body: dict) -> None:
         time.sleep(10 * (attempt + 1))
 
 
-def ab_pr(pr: int, rounds: int) -> str:
+def ab_pr(pr: int, rounds: int, head: str = "") -> str:
     """`tperf ab <pr> <rounds>` with the environment as set (MODEL, SCENARIOS, BENCH_ARGS, GPUS, PUBLISH_REPO), output
-    streamed; the A/B's results directory, or "" if it did not start."""
+    streamed; the A/B's results directory, or "" if it did not start. `head`, the commit the dashboard queued, goes to
+    tperf ab as PR_HEAD: no GitHub API call (the boxes have no token, and share the 60 requests/hour of their IP)."""
     import re as _re
 
     from tperf.common.benchlib import PKG_SRC
 
     env = dict(os.environ, PROFILE="0")
     env["PYTHONPATH"] = os.pathsep.join(p for p in (str(PKG_SRC), env.get("PYTHONPATH", "")) if p)
-    for k in ("BASE", "HEAD"):  # the PR's merge base and head, as tperf ab picks them
+    for k in ("BASE", "HEAD", "PR_HEAD"):  # the PR's merge base and head, as tperf ab picks them
         env.pop(k, None)
+    if re.fullmatch(r"[0-9a-f]{40}", head or ""):
+        env["PR_HEAD"] = head
     proc = subprocess.Popen(
         [sys.executable, "-m", "tperf.ab.run", str(pr), str(rounds)], env=env, stdout=subprocess.PIPE, text=True
     )
@@ -202,7 +205,7 @@ def run_pr(job: dict) -> None:
     for _key, scs in groups.items():
         try:
             with scenario_env(group_spec(scs)):
-                out_dir = ab_pr(pr, rounds)
+                out_dir = ab_pr(pr, rounds, str(job.get("head") or ""))
         except ValueError as e:  # this box cannot run the group (e.g. TP on a one-GPU box)
             log(f"Job {job_id}: skipped {len(scs)} scenario(s): {e}")
             out_dir = ""

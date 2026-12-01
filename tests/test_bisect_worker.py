@@ -109,7 +109,7 @@ def test_pr_bench_runs_tperf_ab_per_model_and_reports_its_verdicts(tmp_path, mon
     (out / "round1-base" / "manifest.json").write_text("{}")
     seen = []
 
-    def ab_pr(pr, rounds):
+    def ab_pr(pr, rounds, head=""):
         seen.append((pr, rounds, os.environ["MODEL"], Path(os.environ["SCENARIOS"]).read_text().count("\n")))
         return str(out) if os.environ["MODEL"].startswith("google") else ""
 
@@ -147,7 +147,9 @@ def test_a_from_pretrained_scenario_reports_its_load_time(tmp_path, monkeypatch)
     (out / "round1-base").mkdir(parents=True)
     (out / "round1-base" / "manifest.json").write_text("{}")
     bench_args = []
-    monkeypatch.setattr(worker, "ab_pr", lambda pr, rounds: bench_args.append(os.environ["BENCH_ARGS"]) or str(out))
+    monkeypatch.setattr(
+        worker, "ab_pr", lambda pr, rounds, head="": bench_args.append(os.environ["BENCH_ARGS"]) or str(out)
+    )
     side = {"attn_implementation": "sdpa", "commit_id": "c" * 40}
     metrics = [
         {"name": "e2e", "column": "e2e_ms_median", "change_pct": 0.1, "ci": [-1.0, 1.2], "base": 900.0,
@@ -325,3 +327,40 @@ def test_no_quiet_window_when_the_worker_runs_the_daily(monkeypatch):
     assert worker.quiet_now(None, datetime(2026, 11, 26, 3, 30, tzinfo=UTC)) is False
     monkeypatch.delenv("DAILY_AT_UTC")
     assert worker.quiet_now(None, datetime(2026, 11, 26, 3, 30, tzinfo=UTC)) is True
+
+
+def test_a_pr_bench_passes_the_queued_head_and_no_api_call(monkeypatch):
+    import io
+    import subprocess
+
+    seen = {}
+
+    class Proc:
+        stdout = io.StringIO("results in /tmp/ab-x\n")
+
+        def wait(self):
+            return 0
+
+    def popen(cmd, env, **kw):
+        seen.update(env)
+        return Proc()
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setenv("PR_HEAD", "stale")
+    assert worker.ab_pr(123, 1, "a" * 40) == "/tmp/ab-x"
+    assert seen["PR_HEAD"] == "a" * 40
+    worker.ab_pr(123, 1, "")
+    assert "PR_HEAD" not in seen or seen["PR_HEAD"] != "stale"
+
+
+def test_pr_state_reads_pr_head_without_the_api(monkeypatch):
+    from tperf.ab import run as ab
+
+    monkeypatch.setattr(ab, "pr_info", lambda pr: (_ for _ in ()).throw(AssertionError("API called")))
+    monkeypatch.setenv("PR_HEAD", "b" * 40)
+    assert ab.pr_state("123") == {"merged": False, "merge_commit_sha": None, "head": {"sha": "b" * 40}}
+    monkeypatch.setenv("PR_HEAD", "nope")
+    import pytest
+
+    with pytest.raises(SystemExit):
+        ab.pr_state("123")
