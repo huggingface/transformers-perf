@@ -20,6 +20,11 @@ Environment:
   BENCH_ARGS    tperf.harness.run_benchmarks arguments (default: -w 5 -i 10 -b 1 -s 128 -n 64). A PR changes the
                 cost of prefill and/or of each decode step, so a few dozen decode steps show it as well as hundreds:
                 raise -n only when the change needs a longer sequence (e.g. crossing a sliding window)
+  WARM_CACHE=1  read the model's checkpoint files into the page cache right before each side runs (0: off). Every
+                round drops the page cache first; without this the side that loads first (one GPU) reads from disk and
+                the other from memory, and two concurrent sides share the disk, so `load` measured I/O and run order.
+                Warm, both sides load from memory: `load` measures the CPU side of loading (conversions, renames,
+                quantizers), which is what a PR changes
   PR_HEAD       the PR's head commit, when the caller knows it (the bisect worker: the dashboard read it when the
                 bench was queued). The PR is then not read from the GitHub API (60 requests/hour per IP without a
                 token): pull/<n>/head is fetched and must contain that commit, and the PR is taken as open
@@ -197,6 +202,28 @@ def pr_info(pr: str) -> dict:
         die(f"cannot read PR #{pr} from the GitHub API: {e}")
 
 
+def warm_cache_cmd(model: str, hf_home: str, python: str = "") -> str:
+    """Shell command reading into the page cache what a side's start reads from disk after the round's cache drop:
+    `model`'s downloaded checkpoint files and, with `python`, its environment's torch, nvidia and triton libraries
+    (~5 GB, else the first side of a round alone reads them from disk). "" for no model."""
+    if not model or "/" not in model:
+        return ""
+    snapshots = f"{hf_home}/hub/models--{model.replace('/', '--')}/snapshots"
+    libs = ""
+    if python:
+        site = f"$({shlex.quote(python)} -c 'import sysconfig; print(sysconfig.get_paths()[\"purelib\"])')"
+        libs = (
+            f'site="{site}"; find "$site/torch" "$site/nvidia" "$site/triton" -type f -name "*.so*" '
+            "-exec cat {} + >/dev/null 2>&1; "
+        )
+    return libs + (
+        # original/: some repos (gpt-oss) ship a second copy of the weights for other runtimes; from_pretrained skips it
+        f"find -L {shlex.quote(snapshots)} -type f \\( -name '*.safetensors' -o -name '*.bin' \\) "
+        "-not -path '*/original/*' "
+        "-exec cat {} + >/dev/null 2>&1; "
+    )
+
+
 def pr_state(pr: str) -> dict:
     """pr_info's fields this script reads (merged, merge_commit_sha, head.sha): from PR_HEAD when set (no API call),
     else from the GitHub API."""
@@ -234,6 +261,7 @@ def main(argv: list[str] | None = None) -> None:
     serve_scenarios = os.environ.get("SERVE_SCENARIOS", str(ROOT / "scenarios/serve-multiturn.jsonl"))
     serve_extra = shlex.split(os.environ.get("SERVE_BENCH_ARGS", ""))
     processors = os.environ.get("PROCESSORS", "")
+    warm_cache = os.environ.get("WARM_CACHE", "1") != "0"
     if processors:
         if tp > 1 or serve:
             die("PROCESSORS runs alone, one GPU per side (no TP, no SERVE)")
@@ -375,6 +403,7 @@ def main(argv: list[str] | None = None) -> None:
             f"harness={version} "
             f"harness_patches={names(harness_patches)}",
             f"kernels base={kernels_dirs['base'] or 'venv'} head={kernels_dirs['head'] or 'venv'}",
+            f"warm_cache={int(warm_cache and not processors)}",
         ]
         (out / "ab.txt").write_text("\n".join(lines) + "\n")
         if scenarios:
@@ -449,8 +478,10 @@ def main(argv: list[str] | None = None) -> None:
                 *remote_module(PY, "common.noise_probe", env["PYTHONPATH"]),
                 "--cpus", cpus[group], "--gpu", gpu, "--out", f"{out_dir}/probe.json", "--", *workload,
             ]  # fmt: skip
+            # processor scenarios name their own checkpoints: only MODEL's could be warmed
+            warm = warm_cache_cmd(model, HF_ENV["HF_HOME"], PY) if warm_cache and not processors else ""
             return (
-                f"mkdir -p {out_dir} && rm -rf {cc} && cd {out_dir} && {cmd(manifest)} && "
+                f"mkdir -p {out_dir} && rm -rf {cc} && cd {out_dir} && {warm}{cmd(manifest)} && "
                 f"{cmd(run)} >{out_dir}/run.log 2>&1; rc=$?; rm -rf {cc}; exit $rc"
             )
 

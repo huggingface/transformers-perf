@@ -81,9 +81,14 @@ SUITES = {
     # fails for M > 1 (prefill), see kernels-community/nvfp4-gemm.
     "qwen3-1.7b-fp8": ("0", "Qwen/Qwen3-1.7B-FP8", "-w 5 -i 10 -b 1 -s 128 -n 64", D / "scenarios/fp8.jsonl"),
     "qwen3-1.7b": ("0", "Qwen/Qwen3-1.7B", "-w 5 -i 10 -b 1 -s 128 -n 64", D / "scenarios/fp8.jsonl"),
+    # The quantized load paths at a size where conversion work shows in `load`: a 9 GB fine-grained FP8 dense model,
+    # and an MXFP4 MoE (32 experts, 13.8 GB; GPT-OSS has no sdpa, hence eager). Short generations: the load and a few
+    # decode steps are what these watch.
+    "qwen3-8b-fp8": ("0", "Qwen/Qwen3-8B-FP8", "-w 3 -i 6 -b 1 -s 128 -n 32", D / "scenarios/fp8.jsonl"),
+    "gpt-oss-20b-mxfp4": ("0", "openai/gpt-oss-20b", "-w 2 -i 4 -b 1 -s 128 -n 32", D / "scenarios/mxfp4.jsonl"),
 }
-# Suites a box runs only when DAILY_SUITES names them (the FP8 pair needs an FP8 GPU)
-OPT_IN = {"qwen3-1.7b-fp8", "qwen3-1.7b"}
+# Suites a box runs only when DAILY_SUITES names them (they need an FP8 GPU, or more memory than an A10G has)
+OPT_IN = {"qwen3-1.7b-fp8", "qwen3-1.7b", "qwen3-8b-fp8", "gpt-oss-20b-mxfp4"}
 NCCL_ENV = {"NCCL_CUMEM_HOST_ENABLE": "0"}  # see `tperf baselines p2p`
 
 # serve suite name -> (gpu, model, scenario name in scenarios/serve-multiturn.jsonl)

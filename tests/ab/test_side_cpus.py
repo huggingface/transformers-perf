@@ -22,3 +22,12 @@ def test_tp_groups_on_one_node(monkeypatch):
     monkeypatch.setattr(run, "cpus_for", fake_cpus_for)
     cpus = run.side_cpus(["0,1", "2,3"], {"0,1": 0, "2,3": 0}, 4)
     assert cpus == {"0,1": "1,2,3,4", "2,3": "5,6,7,8"}
+
+
+def test_warm_cache_reads_the_models_checkpoint_files():
+    from tperf.ab.run import warm_cache_cmd
+
+    c = warm_cache_cmd("openai/gpt-oss-20b", "/mnt/cache/hf")
+    assert "/mnt/cache/hf/hub/models--openai--gpt-oss-20b/snapshots" in c
+    assert "*.safetensors" in c and "-not -path '*/original/*'" in c and c.endswith("; ")
+    assert warm_cache_cmd("", "/x") == ""

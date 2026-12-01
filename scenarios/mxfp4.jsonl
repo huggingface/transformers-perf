@@ -1,0 +1,3 @@
+# An MXFP4 MoE checkpoint (suite gpt-oss-20b-mxfp4, opt-in through DAILY_SUITES): its experts load through the
+# mxfp4 quantizer. GptOss has no sdpa attention.
+{"attn_implementation": "eager"}
