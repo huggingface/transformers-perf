@@ -26,6 +26,7 @@ import sys
 
 
 from tperf.common.benchlib import (
+    CACHE,
     GPU_NUMA_MAP,
     ROOT,
     HF_ENV,
@@ -46,6 +47,7 @@ from tperf.common.benchlib import (
     ssh,
     stamp,
     tune_host,
+    numactl,
 )
 
 
@@ -91,7 +93,7 @@ def main(argv: list[str] | None = None) -> None:
                 node = GPU_NUMA_MAP[int(group.split(",")[0])]
                 tag = f"tp{n}-gpu{group.replace(',', '-')}"
                 d = f"{rdir}/{tag}/run{i}"
-                cc = f"/mnt/cache/compile-cache/{st}-{tag}-run{i}"
+                cc = f"{CACHE}/compile-cache/{st}-{tag}-run{i}"
                 cpus = cpus_for(node, NCORES * n)
                 launch = [PY, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node", n] if n > 1 else [PY]
                 log(f"Run {i}/{a.runs}: TP{n} on GPUs {group} (NUMA node {node})")
@@ -99,7 +101,7 @@ def main(argv: list[str] | None = None) -> None:
                     *env_args({**env, "PYTHONPATH": f"{src}:{w.path}/src", "TORCHINDUCTOR_CACHE_DIR": f"{cc}/inductor",
                                "TRITON_CACHE_DIR": f"{cc}/triton", "CUDA_VISIBLE_DEVICES": group,
                                "OMP_NUM_THREADS": NCORES}),
-                    "numactl", f"--physcpubind={cpus}", f"--membind={node}",
+                    *numactl(cpus, node),
                     *launch, "-m", "tperf.harness.run_benchmarks", "--output-dir", d, "--model-id", MODEL, *BENCH_ARGS,
                     *(["--enable-tp"] if n > 1 else []), "--config-file", f"{rdir}/scenarios.jsonl",
                     "--no-gpu-monitoring", "--commit-id", sha, "--log-level", "WARNING",

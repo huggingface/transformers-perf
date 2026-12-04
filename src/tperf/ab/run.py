@@ -40,8 +40,8 @@ Environment:
   HEAD_EXTRA_PATCHES  patches applied to the head side's harness only (a separate copy of the package), to A/B a
                 change to the benchmark itself; with `main` as the PR, both sides run the main tip. Patch paths
                 start with src/tperf/harness/
-  GPUS="0 4"    the two GPUs used, one per NUMA node; NCORES=8 cores each on the GPU's node. One GPU (GPUS="0", a
-                one-GPU box): the sides run one after the other on it, base first in odd rounds and head first in even
+  GPUS="0 4"    the two GPUs used, one per NUMA node; NCORES=8 cores each on the GPU's node. One GPU (GPUS="0", the
+                default on a one-GPU box): the sides run one after the other on it, base first in odd rounds and head first in even
                 ones, and `tperf ab compare` fits the order effect out where it would fit the GPU difference. No
                 profiles in that mode
   TP=1          tensor parallel size: each side runs under torchrun with --enable-tp on TP GPUs of one NUMA node
@@ -80,9 +80,9 @@ from pathlib import Path
 
 
 from tperf.common.benchlib import (
-    DASHBOARD_SPACE, GPU_NUMA_MAP, ROOT, HF_ENV, HOST, PY, REPO_URL, SSH, TF, Worktree, cmd, cpus_for, daily_lock_free, die,
-    download_model, env_args, log, push_package, remote_module, run_module, scp_from, scp_to, ssh, ssh_out, stamp,
-    tune_host,
+    CACHE, DASHBOARD_SPACE, GPU_NUMA_MAP, ROOT, HF_ENV, HOST, PY, REPO_URL, SSH, TF, Worktree, cmd, cpus_for, daily_lock_free, die,
+    download_model, env_args, gpu_count, log, push_package, remote_module, run_module, scp_from, scp_to, ssh, ssh_out, stamp,
+    tune_host, numactl,
 )  # fmt: skip
 
 
@@ -157,7 +157,7 @@ def profile_sides(
         env = {**HF_ENV, "HF_HUB_OFFLINE": 1, "PYTHONPATH": side_path(src, (kernels_dirs or {}).get(side, ""),
                f"{ab}/{side}/src"), "CUDA_VISIBLE_DEVICES": group,
                "OMP_NUM_THREADS": ncores}  # fmt: skip
-        pin = ["numactl", f"--physcpubind={cpus[group]}", f"--membind={node}"]
+        pin = [*numactl(cpus[group], node)]
         if serve_args is None:
             work = [PY, "-m", "tperf.memory.profile", "--model-id", model, "--out", d, "--no-keep-snapshot",
                     *profile_args(bench_args, scenarios, ab)]  # fmt: skip
@@ -248,7 +248,10 @@ def main(argv: list[str] | None = None) -> None:
     tp = int(os.environ.get("TP", "1"))
     if tp not in DEFAULT_GPUS:
         die("TP must be 1, 2 or 4")
-    gpus = os.environ.get("GPUS", DEFAULT_GPUS[tp]).split()
+    default_gpus = DEFAULT_GPUS[tp]
+    if "GPUS" not in os.environ and tp == 1 and gpu_count() == 1:
+        default_gpus = "0"  # a one-GPU box (a g5 pod): the sides run in turn
+    gpus = os.environ.get("GPUS", default_gpus).split()
     nccl_env = os.environ.get("NCCL_ENV", "NCCL_CUMEM_HOST_ENABLE=0")
     publish_repo = os.environ.get("PUBLISH_REPO", "")
     profile = os.environ.get("PROFILE", "1") != "0"
@@ -423,7 +426,7 @@ def main(argv: list[str] | None = None) -> None:
             out_dir = f"{ab}/results/round{rnd}-{side}"
             src = f"{ab}/src" if side == "base" else f"{ab}/{head_src}"  # the package (harness) this side runs
             # Fresh torch.compile / Triton caches per run: every run measures a true cold start, whatever ran before
-            cc = f"/mnt/cache/compile-cache/{ab_id}-r{rnd}-{side}"
+            cc = f"{CACHE}/compile-cache/{ab_id}-r{rnd}-{side}"
             env = {
                 **HF_ENV,
                 "PYTHONPATH": side_path(src, kernels_dirs[side], f"{ab}/{side}/src"),
@@ -474,7 +477,7 @@ def main(argv: list[str] | None = None) -> None:
                 ]  # fmt: skip
             run = [
                 *env_args(run_env),
-                "numactl", f"--physcpubind={cpus[group]}", f"--membind={node}",
+                *numactl(cpus[group], node),
                 *remote_module(PY, "common.noise_probe", env["PYTHONPATH"]),
                 "--cpus", cpus[group], "--gpu", gpu, "--out", f"{out_dir}/probe.json", "--", *workload,
             ]  # fmt: skip

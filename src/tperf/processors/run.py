@@ -39,6 +39,7 @@ from tperf.common.benchlib import (
     ssh,
     stamp,
     tune_host,
+    numactl,
 )
 
 
@@ -90,7 +91,7 @@ def main(argv: list[str] | None = None) -> None:
                 log(f"Run {i}/{a.runs}: {t} thread(s) on NUMA node {NODE}")
                 bench = [
                     *env_args({**env, "OMP_NUM_THREADS": t, "CUDA_VISIBLE_DEVICES": GPU}),
-                    "numactl", f"--physcpubind={cpus}", f"--membind={NODE}",
+                    *numactl(cpus, NODE),
                     *remote_module(PY, "processors.bench", f"{src}:{pythonpath}"),
                     "--scenarios", f"{rdir}/scenarios.jsonl", "--output-dir", d,
                     "--threads", t, *PROC_ARGS,

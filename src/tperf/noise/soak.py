@@ -26,7 +26,7 @@ from pathlib import Path
 
 from tperf.common.benchlib import (
     GPU_NUMA_MAP, HOST, PY, ROOT, cpus_for, die, log, push_package, remote_module, require_host, run_module, ssh,
-    stamp,
+    stamp, numactl,
 )  # fmt: skip
 
 MAX_FAILED_BATCHES = 3
@@ -43,7 +43,7 @@ def host_probe(src: str, node: int, cpus: str) -> dict:
     """One contention probe on the first benchmark CPU (memory from the GPU's node)."""
     first = cpus.split(",")[0]
     out = ssh(
-        ["numactl", f"--physcpubind={first}", f"--membind={node}",
+        [*numactl(first, node),
          *remote_module(PY, "noise.host_probe", src), "--cpus", cpus],
         capture=True,
     ).stdout  # fmt: skip

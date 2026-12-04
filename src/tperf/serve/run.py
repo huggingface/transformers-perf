@@ -23,8 +23,8 @@ import sys
 from pathlib import Path
 
 from tperf.common.benchlib import (
-    GPU_NUMA_MAP, HF_ENV, PY, REPO_URL, ROOT, TF, Worktree, cmd, cpus_for, die, download_model, env_args,
-    fetch_main, fetch_results, locked, log, push_package, scp_to, ssh, ssh_out, stamp,
+    CACHE, GPU_NUMA_MAP, HF_ENV, PY, REPO_URL, ROOT, TF, Worktree, cmd, cpus_for, die, download_model, env_args,
+    fetch_main, fetch_results, locked, log, push_package, scp_to, ssh, ssh_out, stamp, numactl,
 )  # fmt: skip
 
 
@@ -88,12 +88,12 @@ def main(argv: list[str] | None = None) -> None:
             ssh(["git", "-C", w.path, "apply", f"{rdir}/src-patches/{Path(patch).name}"])
             print(f"applied {Path(patch).name}", file=sys.stderr)
         log(f"transformers {sha[:12]} ({a.target}), {model}, GPU {gpu}, scenario {index} of {scenarios.name}")
-        cc = f"/mnt/cache/compile-cache/{st}-serve"
+        cc = f"{CACHE}/compile-cache/{st}-serve"
         bench = [
             *env_args({**HF_ENV, "HF_HUB_OFFLINE": 1, "PYTHONPATH": f"{src}:{w.path}/src", "CUDA_VISIBLE_DEVICES": gpu,
                        "OMP_NUM_THREADS": ncores, "TORCHINDUCTOR_CACHE_DIR": f"{cc}/inductor",
                        "TRITON_CACHE_DIR": f"{cc}/triton"}),
-            "numactl", f"--physcpubind={cpus}", f"--membind={node}",
+            *numactl(cpus, node),
             PY, "-m", "tperf.serve.bench", "--model-id", model, "--out", f"{rdir}/serve", "--python", PY,
             "--commit", sha, "--config-file", f"{rdir}/{scenarios.name}", "--scenario-index", index, *extra,
         ]  # fmt: skip

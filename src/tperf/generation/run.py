@@ -32,8 +32,8 @@ import sys
 
 
 from tperf.common.benchlib import (
-    GPU_NUMA_MAP, ROOT, HF_ENV, HOST, PY, SSH, TF, cmd, cpus_for, die, download_model, env_args, log, push_package,
-    remote_module, run_module, scp_from, ssh, ssh_out, stamp, tune_host,
+    CACHE, GPU_NUMA_MAP, ROOT, HF_ENV, HOST, PY, SSH, TF, cmd, cpus_for, die, download_model, env_args, log, push_package,
+    remote_module, run_module, scp_from, ssh, ssh_out, stamp, tune_host, numactl,
 )  # fmt: skip
 
 
@@ -77,11 +77,11 @@ def main(argv: list[str] | None = None) -> None:
             "--model", model, "--bench-args", bench_args, "--group", group, "--run", i, "--label", label,
         ])  # fmt: skip
         # Fresh torch.compile / Triton caches per run: every run measures a true cold start
-        cc = f"/mnt/cache/compile-cache/{group}-run{i}"
+        cc = f"{CACHE}/compile-cache/{group}-run{i}"
         env = {**HF_ENV, "TORCHINDUCTOR_CACHE_DIR": f"{cc}/inductor", "TRITON_CACHE_DIR": f"{cc}/triton",
                "CUDA_VISIBLE_DEVICES": gpu, "PYTHONPATH": src}  # fmt: skip
         run = [
-            *env_args(env), "numactl", f"--physcpubind={cpus}", f"--membind={node}",
+            *env_args(env), *numactl(cpus, node),
             *remote_module(PY, "common.noise_probe", src), "--cpus", cpus, "--gpu", gpu,
             "--out", f"{rdir}/run{i}/probe.json", "--",
             PY, "-m", "tperf.harness.run_benchmarks", "--output-dir", f"{rdir}/run{i}", "--model-id", model,
