@@ -100,17 +100,17 @@ def main(argv: list[str] | None = None) -> None:
             sys.exit(1)
         scp_from(f"{rdir}/run{i}", out, recursive=True)
 
+    # Runs UNSTABLE across each other (a metric above the CoV limit): kept with compare.txt, not published, exit 1
     compare = run_module(
         "generation.compare",
         *sorted(str(p) for p in out.glob("run*") if p.is_dir()),
-        check=True,
         stdout=subprocess.PIPE,
         text=True,
     )
     print(compare.stdout, end="")
     (out / "compare.txt").write_text(compare.stdout)
 
-    if publish_repo:
+    if publish_repo and not compare.returncode:
         log(f"Publishing to {publish_repo}")
         hub_env = env_args({**HF_ENV, "HF_HUB_DISABLE_PROGRESS_BARS": 1})
         published = ssh(
@@ -120,6 +120,8 @@ def main(argv: list[str] | None = None) -> None:
         ).stdout  # fmt: skip
         print(published, end="")
         (out / "publish.txt").write_text(published)
+    if compare.returncode:
+        sys.exit(compare.returncode)
 
 
 if __name__ == "__main__":

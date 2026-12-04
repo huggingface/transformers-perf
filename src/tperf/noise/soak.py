@@ -120,10 +120,15 @@ def main(argv: list[str] | None = None) -> int:
             dirs = sorted((ROOT / "results").glob(f"*-{group}"))
             meta["batches"].append({"batch": batch, "exit": rc, "dir": str(dirs[-1]) if dirs else None})
             (out / "soak.json").write_text(json.dumps(meta, indent=2))
-            failed = failed + 1 if rc else 0
-            if rc:
+            # An UNSTABLE batch (exit 1, runs compared) is data, the very thing a soak measures: a batch failed only
+            # when its runs did not complete (no compare.txt)
+            done = bool(dirs) and (dirs[-1] / "compare.txt").is_file()
+            failed = 0 if done else failed + 1
+            if not done:
                 log(f"batch {batch} failed (exit {rc}), see {out / 'soak.log'}")
                 time.sleep(60)
+            elif rc:
+                log(f"batch {batch}: unstable across its runs (kept)")
     finally:
         stop.set()
         thread.join(timeout=120)
