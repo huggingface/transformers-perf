@@ -18,6 +18,7 @@ from pathlib import Path
 
 
 from tperf.common.benchlib import (
+    CACHE,
     GPU_NUMA_MAP,
     ROOT,
     HF_ENV,
@@ -37,6 +38,7 @@ from tperf.common.benchlib import (
     ssh,
     stamp,
     tune_host,
+    numactl,
 )
 
 
@@ -78,7 +80,7 @@ def main(argv: list[str] | None = None) -> None:
             n = group.count(",") + 1
             node = GPU_NUMA_MAP[int(group.split(",")[0])]
             cpus = cpus_for(node, NCORES * n)
-            cc = f"/mnt/cache/compile-cache/{st}-tp{n}"
+            cc = f"{CACHE}/compile-cache/{st}-tp{n}"
             # `-m tperf.tp.profile`, found through PYTHONPATH (plain python, or torchrun's own -m)
             launch = [PY, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node", n] if n > 1 else [PY]
             log(f"TP{n} on GPUs {group}")
@@ -86,7 +88,7 @@ def main(argv: list[str] | None = None) -> None:
                 *env_args({**env, "PYTHONPATH": f"{src}:{w.path}/src", "TORCHINDUCTOR_CACHE_DIR": f"{cc}/inductor",
                            "TRITON_CACHE_DIR": f"{cc}/triton", "CUDA_VISIBLE_DEVICES": group,
                            "OMP_NUM_THREADS": NCORES}),
-                "numactl", f"--physcpubind={cpus}", f"--membind={node}",
+                *numactl(cpus, node),
                 *launch, "-m", "tperf.tp.profile", "--model", MODEL, "--out", f"{rdir}/traces", *PROFILE_ARGS,
             ]  # fmt: skip
             rc = ssh(

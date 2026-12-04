@@ -26,7 +26,7 @@ from pathlib import Path
 
 from tperf.common.benchlib import (
     GPU_NUMA_MAP, HOST, PY, ROOT, cpus_for, die, log, push_package, remote_module, require_host, run_module, ssh,
-    stamp,
+    stamp, numactl,
 )  # fmt: skip
 
 MAX_FAILED_BATCHES = 3
@@ -43,7 +43,7 @@ def host_probe(src: str, node: int, cpus: str) -> dict:
     """One contention probe on the first benchmark CPU (memory from the GPU's node)."""
     first = cpus.split(",")[0]
     out = ssh(
-        ["numactl", f"--physcpubind={first}", f"--membind={node}",
+        [*numactl(first, node),
          *remote_module(PY, "noise.host_probe", src), "--cpus", cpus],
         capture=True,
     ).stdout  # fmt: skip
@@ -120,10 +120,15 @@ def main(argv: list[str] | None = None) -> int:
             dirs = sorted((ROOT / "results").glob(f"*-{group}"))
             meta["batches"].append({"batch": batch, "exit": rc, "dir": str(dirs[-1]) if dirs else None})
             (out / "soak.json").write_text(json.dumps(meta, indent=2))
-            failed = failed + 1 if rc else 0
-            if rc:
+            # An UNSTABLE batch (exit 1, runs compared) is data, the very thing a soak measures: a batch failed only
+            # when its runs did not complete (no compare.txt)
+            done = bool(dirs) and (dirs[-1] / "compare.txt").is_file()
+            failed = 0 if done else failed + 1
+            if not done:
                 log(f"batch {batch} failed (exit {rc}), see {out / 'soak.log'}")
                 time.sleep(60)
+            elif rc:
+                log(f"batch {batch}: unstable across its runs (kept)")
     finally:
         stop.set()
         thread.join(timeout=120)

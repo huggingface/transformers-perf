@@ -22,6 +22,9 @@ with py-spy on the server, tperf.serve.bench --profile -> tperf.serve.report), p
 the dataset and linked from the dashboard's daily points. MEMORY_PROFILE=0 skips them; a failed profile is logged and
 fails nothing.
 Skipped (exit 0) if a benchmark is already running on the host.
+In a bench pod (KUBERNETES_SERVICE_HOST set, see docs/kubernetes.md): the host is tuned by its node, and the per-run
+page-cache drop is asked of the pod's tuner sidecar (tperf/host/pod_tune.py) when it has one; cores come from the
+pod's cpuset; caches live under BENCH_CACHE (default /opt/bench/cache, /mnt/cache on a VM).
 Progress, for `tperf bisect worker` (which starts this run at 03:00 UTC and shows it in the dashboard's Bench queue):
 a line "stages <n>" once the stages are known, then "stage <ok|failed>: <label>" as each one ends.
 
@@ -60,6 +63,8 @@ LABEL_PREFIX = os.environ.get("LABEL_PREFIX") or "daily"  # rows are <prefix>-<s
 NCORES = int(os.environ.get("NCORES") or 8)
 GPU_NUMA_MAP = [int(n) for n in (os.environ.get("GPU_NUMA_MAP") or "0 0 0 0 1 1 1 1").split()]
 MEMORY_PROFILE = os.environ.get("MEMORY_PROFILE", "1") != "0"
+IN_POD = bool(os.environ.get("KUBERNETES_SERVICE_HOST"))
+CACHE = os.environ.get("BENCH_CACHE") or ("/opt/bench/cache" if IN_POD else "/mnt/cache")
 PROC_PYTHONPATH_EXTRA = "/opt/bench/proc-deps"  # torchvision and Pillow, not in the tbv2-venv
 
 # suite name -> (GPU, or GPU group for tensor parallelism, model, bench args, scenarios file or None for --level 1).
@@ -113,8 +118,8 @@ box_gpus(os.environ.get("SUITE_GPUS", ""))
 
 os.environ.update(
     PYTHONPATH=SRC,  # every child below runs tperf modules with `-m`
-    HF_HOME="/mnt/cache/hf",
-    HF_TOKEN_PATH=f"{Path.home()}/.cache/huggingface/token",
+    HF_HOME=f"{CACHE}/hf",
+    HF_TOKEN_PATH=os.environ.get("HF_TOKEN_PATH") or f"{Path.home()}/.cache/huggingface/token",
     HF_HUB_DISABLE_PROGRESS_BARS="1",
 )
 
@@ -128,11 +133,23 @@ def git(*args: str, **kw) -> str:
 
 
 def tune_host() -> None:
-    subprocess.run(
-        ["sudo", "/usr/bin/python3", f"{SRC}/tperf/host/prepare.py", "apply"],
-        check=True,
-        stdout=subprocess.DEVNULL,
+    if not IN_POD:
+        subprocess.run(
+            ["sudo", "/usr/bin/python3", f"{SRC}/tperf/host/prepare.py", "apply"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+        return
+    # A pod: the node is tuned; the page-cache drop is the tuner sidecar's (exit 3: this pod has none)
+    tuner = subprocess.run(
+        ["/usr/bin/python3", f"{SRC}/tperf/host/pod_tune.py", "apply"], text=True, capture_output=True
     )
+    if tuner.returncode == 3:
+        if not getattr(tune_host, "warned", False):
+            log("no tuner sidecar in this pod: the page cache is not dropped between runs")
+            tune_host.warned = True
+    elif tuner.returncode:
+        raise SystemExit(f"the tuner sidecar failed: {tuner.stdout.strip()}")
 
 
 def cpus_for(node: int, slot: int = 0, cores: int = 0) -> str:
@@ -140,18 +157,35 @@ def cpus_for(node: int, slot: int = 0, cores: int = 0) -> str:
     Runs at the same time on one node take slots 0, 1, ...: each its own cores."""
     cores = cores or NCORES
     out = subprocess.run(["lscpu", "-p=CPU,CORE,NODE"], check=True, text=True, capture_output=True).stdout
+    allowed = allowed_cpus()  # all CPUs on a VM, the cpuset in a pod
+    rows = [[int(x) for x in line.split(",")[:3]] for line in out.splitlines() if line[:1].isdigit()]
+    on_node = [(cpu, core) for cpu, core, n in rows if n == node]
+    # the node's first core is housekeeping: skipped when it is ours (a VM), already outside the cpuset in a pod
+    skip = on_node[0][1] if on_node and on_node[0][0] in allowed else None
     seen, cpus = set(), []
-    for line in out.splitlines():
-        if line.startswith("#"):
-            continue
-        cpu, core, n = line.split(",")[:3]
-        if int(n) == node and core not in seen:
+    for cpu, core in on_node:
+        if cpu in allowed and core != skip and core not in seen:
             seen.add(core)
-            cpus.append(cpu)
-    picked = cpus[1 + slot * cores : 1 + (slot + 1) * cores]
+            cpus.append(str(cpu))
+    picked = cpus[slot * cores : (slot + 1) * cores]
     if len(picked) < cores:
-        raise SystemExit(f"NUMA node {node} has {len(cpus)} cores: not enough for slot {slot} of {cores}")
+        raise SystemExit(f"NUMA node {node} has {len(cpus)} usable cores: not enough for slot {slot} of {cores}")
     return ",".join(picked)
+
+
+def allowed_cpus() -> set[int]:
+    """The CPUs this process may run on (Linux); every CPU where the call does not exist."""
+    if hasattr(os, "sched_getaffinity"):
+        return os.sched_getaffinity(0)
+    return set(range(os.cpu_count() or 1))
+
+
+def pin(cpus: str, node: int) -> list[str]:
+    """numactl to `cpus`, and to `node`'s memory on a multi-node host (one node: nothing to bind, and a pod's seccomp
+    profile refuses set_mempolicy)."""
+    out = subprocess.run(["lscpu", "-p=NODE"], check=True, text=True, capture_output=True).stdout
+    nodes = {line for line in out.splitlines() if line[:1].isdigit()}
+    return ["numactl", f"--physcpubind={cpus}", *([f"--membind={node}"] if len(nodes) > 1 else [])]
 
 
 def node_of(gpus: str) -> int:
@@ -226,7 +260,7 @@ class Daily:
         node = node_of(group)
         cpus = cpus_for(node, slot, NCORES * tp)
         d = self.out / s / f"run{i}"
-        cc = f"/mnt/cache/compile-cache/daily-{self.stamp}-{s}-run{i}"
+        cc = f"{CACHE}/compile-cache/daily-{self.stamp}-{s}-run{i}"
         scen_arg = ["--config-file", str(scen)] if scen else ["--level", "1"]
         d.mkdir(parents=True, exist_ok=True)
         shutil.rmtree(cc, ignore_errors=True)
@@ -260,7 +294,7 @@ class Daily:
             tp_args = ["--enable-tp"]
             io["env"].update(NCCL_ENV, OMP_NUM_THREADS=str(NCORES))
         proc = subprocess.Popen(
-            argv("numactl", f"--physcpubind={cpus}", f"--membind={node}",
+            argv(*pin(cpus, node),
              *module("common.noise_probe"), "--cpus", cpus, "--gpu", gpu, "--out", d / "probe.json", "--",
              *launch, "-m", "tperf.harness.run_benchmarks", "--output-dir", d, "--model-id", model, *shlex.split(args),
              *scen_arg, *tp_args, "--no-gpu-monitoring", "--commit-id", self.sha, "--log-level", "WARNING"),
@@ -315,7 +349,7 @@ class Daily:
             env = dict(os.environ, PYTHONPATH=f"{SRC}:{self.w}/src", CUDA_VISIBLE_DEVICES=str(gpu))
             with open(self.out / s / "memory.log", "w") as logf:
                 proc = subprocess.Popen(
-                    argv("numactl", f"--physcpubind={cpus_for(node, slot[s])}", f"--membind={node}",
+                    argv(*pin(cpus_for(node, slot[s]), node),
                      *module("memory.profile"),
                      "--model-id", model, "--out", d, "--no-keep-snapshot", *keep,
                      *(["--config-file", scen, "--scenario-index", 0] if scen else [])),
@@ -349,7 +383,7 @@ class Daily:
             with open(self.out / s / "profile.log", "w") as logf:
                 io = dict(cwd="/tmp", env=env, stdout=logf, stderr=subprocess.STDOUT)
                 rc = subprocess.run(
-                    argv("numactl", f"--physcpubind={cpus_for(node)}", f"--membind={node}",
+                    argv(*pin(cpus_for(node), node),
                      *module("serve.bench"), "--model-id", model, "--out", d / "serve", "--python", PY,
                      "--commit", self.sha, "--config-file", scen, "--scenario-index", names.index(name), "--profile"),
                     **io,
@@ -397,7 +431,7 @@ class Daily:
                     return False
                 io["env"] = dict(env, CUDA_VISIBLE_DEVICES=str(gpu))
                 rc = subprocess.run(
-                    argv("numactl", f"--physcpubind={cpus}", f"--membind={node}",
+                    argv(*pin(cpus, node),
                      *module("common.noise_probe"), "--cpus", cpus, "--gpu", gpu, "--out", d / "probe.json", "--",
                      *module("serve.bench"), "--model-id", model, "--out", d / "serve", "--python", PY,
                      "--commit", self.sha, "--config-file", scen, "--scenario-index", names.index(name)),
@@ -437,7 +471,7 @@ for m in {{s['model'] for s in scenarios if s.get('stage', 'processor') != 'proc
             dirs.append(d)
             with open(d / "run.log", "w") as logf:
                 rc = subprocess.run(
-                    argv("numactl", f"--physcpubind={cpus}", "--membind=0", *module("processors.bench"),
+                    argv(*pin(cpus, 0), *module("processors.bench"),
                      "--scenarios", scen, "--output-dir", d, "--threads", NCORES),
                     cwd="/tmp", env=run_env, stdout=logf, stderr=subprocess.STDOUT,
                 ).returncode  # fmt: skip

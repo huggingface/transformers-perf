@@ -12,7 +12,7 @@ The dashboard never reaches the bench host: this worker polls it. Each loop:
                                              {"kind": "done", "result": {"state": "failed", "reason": ...}} on error
 
 A job is the same thing as `tperf bisect` run by hand (tperf.bisect.run.run_job), so it reaches the bench host the
-same way: over ssh to HOST. On the bench host itself, set HOST=<user>@localhost. Every A/B takes the daily run's lock
+same way: over ssh to HOST. On the bench host itself, set HOST=<user>@localhost; in a bench pod, HOST=local (no ssh). Every A/B takes the daily run's lock
 for its runs; the worker claims nothing while the lock is held.
 
 The box's daily benchmark goes through the worker too when DAILY_AT_UTC is set (`tperf deploy --bisect-worker` sets it
@@ -30,7 +30,7 @@ Environment:
   DAILY_AT_UTC        "HH:MM": run the box's daily benchmark from this time each day (unset: bench-daily.timer does)
   DAILY_STATE         file holding the date of the last daily run started here (default: daily-last)
   BISECT_BOX          this box's name, for the logs (the dashboard knows the box from the token)
-  GPUS                the two GPUs of each A/B (default "1 5": not the daily suites' GPUs 0 and 4)
+  GPUS                the two GPUs of each A/B (default "1 5": not the daily suites' GPUs 0 and 4; "0" on a one-GPU box)
   TP_NCORES           cores per rank of a parallel scenario's A/B (default: NCORES, lowered so both sides' ranks fit
                       on one NUMA node: g5.12xlarge's 24 cores give 5 per rank at TP2)
   TP_GPUS             the two GPU groups of a tensor/pipeline parallel scenario's A/B, e.g. "0,1 2,3" (default: from
@@ -392,8 +392,18 @@ class scenario_env:
                 os.environ[k] = v
 
 
+def local_gpus() -> int:
+    """GPUs on this machine (the worker runs on the bench box); 0 when nvidia-smi cannot tell."""
+    try:
+        out = subprocess.run(["nvidia-smi", "-L"], text=True, capture_output=True, timeout=30).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return 0
+    return len(out.splitlines())
+
+
 def run(job: dict) -> None:
-    os.environ.setdefault("GPUS", "1 5")  # every job: not the daily suites' GPUs 0 and 4
+    # every job: not the daily suites' GPUs 0 and 4; a one-GPU box (a pod) runs the sides in turn on its GPU
+    os.environ.setdefault("GPUS", "0" if local_gpus() == 1 else "1 5")
     if job.get("kind") == "pr":
         try:
             run_pr(job)
