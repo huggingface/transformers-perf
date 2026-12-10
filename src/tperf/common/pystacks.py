@@ -96,10 +96,14 @@ def record_command(
     """`py-spy record` writing folded stacks to `output`. With `pid`, attaches to that process (needs ptrace rights:
     root, or kernel.yama.ptrace_scope=0); without, append the command to run (py-spy is then its parent, which needs
     no extra rights on Linux)."""
-    args = [pyspy, "record", "--format", "raw", "--full-filenames", "--nonblocking", "--rate", str(rate),
+    args = [pyspy, "record", "--format", "raw", "--full-filenames", "--rate", str(rate),
             "--output", str(output)]  # fmt: skip
+    # --native reads native stacks, which py-spy cannot do under --nonblocking (it must pause the process to walk them);
+    # otherwise --nonblocking keeps sampling from pausing the profiled process (essential when attaching to a server).
     if native:
         args.append("--native")
+    else:
+        args.append("--nonblocking")
     if idle:
         args.append("--idle")
     if threads:

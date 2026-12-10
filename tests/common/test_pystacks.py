@@ -110,5 +110,8 @@ def test_record_command():
     launch = record_command("out.folded", rate=250, pyspy="/v/bin/py-spy")
     assert launch[:2] == ["/v/bin/py-spy", "record"] and launch[-1] == "--"
     assert "--full-filenames" in launch and launch[launch.index("--rate") + 1] == "250"
+    assert "--nonblocking" in launch and "--native" not in launch  # non-native samples without pausing the process
     attach = record_command("out.folded", pid=42, threads=True, native=True)
     assert attach[-2:] == ["--pid", "42"] and "--threads" in attach and "--native" in attach
+    # py-spy cannot read native stacks under --nonblocking, so native drops it
+    assert "--nonblocking" not in attach
