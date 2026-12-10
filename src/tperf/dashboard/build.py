@@ -175,6 +175,67 @@ def link_memory_reports(series: list[dict], reports: dict[str, str]) -> list[str
     return sorted(linked)
 
 
+def time_reports(dataset: str) -> set[str]:
+    """Group ids whose memory profile also wrote a time.html (the python + device time report)."""
+    from huggingface_hub import HfFileSystem
+
+    fs = HfFileSystem()
+    return {path.rsplit("/", 2)[-2] for path in fs.glob(f"datasets/{dataset}/memory/*/*/time.html")}
+
+
+def link_time_reports(series: list[dict], groups: set[str]) -> None:
+    """Set point["time"] (the same group's time.html) on points of the last MEMORY_DAYS days whose group has one."""
+    days = sorted({p["date"][:10] for s in series for p in s["points"]})[-MEMORY_DAYS:]
+    for s in series:
+        for p in s["points"]:
+            if p.get("group") in groups and p["date"][:10] in days:
+                p["time"] = f"memory/{p['group']}/time.html"
+
+
+def _report_warning(profile: dict, kind: str) -> str | None:
+    """A short warning reason for a report's profile.json, or None. Memory: a recorded error. Time: an error, or the
+    device pass's 'GPU waits for Python' finding (tperf.memory.device.device_findings)."""
+    if not profile:
+        return None
+    if profile.get("error"):
+        return f"error: {str(profile['error'])[:80]}"
+    if kind == "time":
+        from tperf.memory.device import device_findings
+
+        found, _ = device_findings(profile.get("device"))
+        warn = next((f for f in found if f[0] == "warn"), None)
+        if warn:
+            return warn[1]
+    return None
+
+
+def annotate_report_warnings(series: list[dict], dataset: str) -> None:
+    """Read the latest linked memory and time report per series and set point["memory_warn"] / point["time_warn"] to a
+    short reason. Best-effort: a missing or unreadable profile.json is simply no warning."""
+    from huggingface_hub import HfFileSystem
+
+    fs = HfFileSystem()
+    cache: dict[str, dict] = {}
+
+    def profile_of(rel_report: str) -> dict:
+        directory = rel_report.rsplit("/", 1)[0]
+        if directory not in cache:
+            try:
+                cache[directory] = json.loads(fs.read_text(f"datasets/{dataset}/{directory}/profile.json"))
+            except Exception:
+                cache[directory] = {}
+        return cache[directory]
+
+    for s in series:
+        for key, warn_key in (("memory", "memory_warn"), ("time", "time_warn")):
+            latest = next((p for p in reversed(s["points"]) if p.get(key)), None)
+            if latest is None:
+                continue
+            reason = _report_warning(profile_of(latest[key]), key)
+            if reason:
+                latest[warn_key] = reason
+
+
 def main_series(rows: list[dict]) -> list[dict]:
     """Daily main runs, one series per (model, scenario), one point per day (group of runs)."""
     daily = [r for r in rows if (r.get("label") or "").startswith("daily-") and r.get("source") == "main"]
@@ -471,7 +532,8 @@ def link_ab_profiles(abs_: list[dict], reports: dict[str, str], days: int = MEMO
     return groups
 
 
-def build(rows: list[dict], proc_rows: list[dict] = (), reports: dict[str, str] | None = None) -> dict[str, dict]:
+def build(rows: list[dict], proc_rows: list[dict] = (), reports: dict[str, str] | None = None,
+          dataset: str = DATASET) -> dict[str, dict]:  # fmt: skip
     """Page file name -> page data. With `reports` (memory_reports), pages["_memory"] lists the reports to copy."""
     latest = max(rows, key=lambda r: r["started_at"]) if rows else {}
     common = {
@@ -481,9 +543,13 @@ def build(rows: list[dict], proc_rows: list[dict] = (), reports: dict[str, str] 
     }
     series = main_series(rows)
     memory = link_memory_reports(series, reports or {})
+    if reports:
+        link_time_reports(series, time_reports(dataset))
     procs = processor_series(list(proc_rows))
     abs_ = ab_results(rows)
     memory += link_ab_profiles(abs_, reports or {})
+    if reports:
+        annotate_report_warnings(series, dataset)
     by_pr: dict[int | None, list[dict]] = defaultdict(list)
     for a in abs_:
         by_pr[int(a["pr"]) if a["pr"] else None].append(a)
@@ -562,7 +628,7 @@ def copy_memory_reports(dataset: str, memory: dict[str, str], out: Path) -> None
     for group, directory in memory.items():
         dest = out / "memory" / group
         dest.mkdir(parents=True, exist_ok=True)
-        for name in ("report.html", "host-flamegraph.html"):
+        for name in ("report.html", "host-flamegraph.html", "time.html"):
             try:
                 local = hf_hub_download(dataset, f"{directory}/{name}", repo_type="dataset")
             except Exception as e:  # a report without a flamegraph (--no-memray) is still a report
@@ -585,7 +651,8 @@ def main(argv: list[str] | None = None) -> None:
     )
     a = p.parse_args(argv)
 
-    pages = build(load_rows(a.dataset), load_rows(a.dataset, "processors"), memory_reports(a.dataset))
+    pages = build(load_rows(a.dataset), load_rows(a.dataset, "processors"), memory_reports(a.dataset),
+                  dataset=a.dataset)  # fmt: skip
     memory = pages.pop("_memory")
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
