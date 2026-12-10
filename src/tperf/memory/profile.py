@@ -276,10 +276,13 @@ def record(a: argparse.Namespace) -> None:
 
                     # the measured call itself: time_generate's garbage collection and memory flush would show as
                     # GPU idle time that is the benchmark's, not the model's
-                    def generate() -> None:
-                        runner.model.generate(**runner.inputs, streamer=BenchmarkStreamer())
+                    def generate(max_new_tokens: int | None = None) -> None:
+                        kwargs = dict(runner.inputs)
+                        if max_new_tokens is not None:
+                            kwargs["max_new_tokens"] = kwargs["min_new_tokens"] = max_new_tokens
+                        runner.model.generate(**kwargs, streamer=BenchmarkStreamer())
 
-                    device_summary = record_device(generate, tokens, a.out)
+                    device_summary = record_device(generate, tokens, a.out, a.num_tokens_to_generate)
             else:
                 _tperf_phase_generations(runner, config, iterations)
             mark("generations")
