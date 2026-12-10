@@ -1,0 +1,8 @@
+{"bench": "tokenize", "tokenizer": "meta-llama/Llama-2-7b-hf", "batch_size": 1, "seq_len": 128, "mode": "single"}
+{"bench": "tokenize", "tokenizer": "meta-llama/Llama-2-7b-hf", "batch_size": 32, "seq_len": 128, "mode": "single"}
+{"bench": "tokenize", "tokenizer": "meta-llama/Llama-2-7b-hf", "batch_size": 32, "seq_len": 128, "mode": "batch"}
+{"bench": "tokenize", "tokenizer": "meta-llama/Llama-2-7b-hf", "batch_size": 32, "seq_len": 1024, "mode": "batch"}
+{"bench": "tokenize", "tokenizer": "google/gemma-3-1b-it", "batch_size": 32, "seq_len": 1024, "mode": "batch"}
+{"bench": "safetensors", "synth_mb": 512, "dtype": "float32", "loader": "torch"}
+{"bench": "safetensors", "synth_mb": 512, "dtype": "float32", "loader": "safe_open"}
+{"bench": "safetensors", "synth_mb": 2048, "dtype": "bfloat16", "loader": "torch"}
