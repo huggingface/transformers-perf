@@ -1,7 +1,7 @@
 """tperf baselines run: record GPU noise baselines on the bench host, from your workstation.
 
 Usage: tperf baselines run [label]          (HOST=ubuntu@IP to override the host)
-  NVBW_RUNS=5   NUMA_NODES="0 1"   GPU_NUMA_MAP="0 0 0 0 1 1 1 1"
+  NVBW_RUNS=5   NUMA_NODES="0 1" (default: the host's nodes)   GPU_NUMA_MAP="0 0 0 0 1 1 1 1"
 
 Prerequisites on the host: `tperf host tune apply`, then `tperf host install`.
 For every GPU, pinned to the NUMA node its PCIe device sits on:
@@ -19,16 +19,22 @@ import sys
 
 
 from tperf.common.benchlib import (
-    GPU_NUMA_MAP, ROOT, env_args, log, push_package, remote_module, run_module, ssh, ssh_out, stamp, tune_host,
+    GPU_NUMA_MAP, ROOT, env_args, host_cpus, log, numa_nodes, numactl, push_package, remote_module, run_module, ssh,
+    ssh_out, stamp, tune_host,
 )  # fmt: skip
 
 
 NVBW_RUNS = int(os.environ.get("NVBW_RUNS") or 5)
-NUMA_NODES = (os.environ.get("NUMA_NODES") or "0 1").split()
 COUNTERS = ",".join(
     f"clocks_event_reasons_counters.{c}"
     for c in ("sw_power_cap", "sw_thermal_slowdown", "hw_thermal_slowdown", "hw_power_brake_slowdown")
 )
+
+
+def node_cpus(node: int) -> str:
+    """Every CPU of a NUMA node this host lets us use (numactl --cpunodebind, within a pod's cpuset)."""
+    rows, allowed = host_cpus()
+    return ",".join(str(cpu) for cpu, _, n in rows if n == node and cpu in allowed)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -64,7 +70,7 @@ def main(argv: list[str] | None = None) -> int:
         with open(out / f"gpu{g}-counters-before.csv", "w") as f:
             ssh(counters, stdout=f)
         gemm = ssh(
-            [*env_args({"CUDA_VISIBLE_DEVICES": g}), "numactl", f"--cpunodebind={node}", f"--membind={node}",
+            [*env_args({"CUDA_VISIBLE_DEVICES": g}), *numactl(node_cpus(node), node),
              *remote_module("/opt/bench/venv/bin/python", "baselines.gemm", src), "--dtype", "bf16"],
             capture=True,
         ).stdout  # fmt: skip
@@ -74,12 +80,13 @@ def main(argv: list[str] | None = None) -> int:
             ssh(counters, stdout=f)
 
     # Device-to-device tests are skipped: peer-to-peer is disabled on this VM (nvbandwidth waives them).
+    nodes = [int(n) for n in os.environ.get("NUMA_NODES", "").split()] or numa_nodes()
     for r in range(1, NVBW_RUNS + 1):
-        for n in NUMA_NODES:
+        for n in nodes:
             log(f"nvbandwidth run {r}/{NVBW_RUNS}, host memory on NUMA node {n}")
             with open(out / f"nvbandwidth-node{n}-run{r}.txt", "w") as f:
                 ssh(
-                    ["numactl", f"--cpunodebind={n}", f"--membind={n}", "/opt/bench/nvbandwidth/nvbandwidth",
+                    [*numactl(node_cpus(n), n), "/opt/bench/nvbandwidth/nvbandwidth",
                      "-t", "host_to_device_memcpy_ce", "device_to_host_memcpy_ce", "host_device_latency_sm"],
                     stdout=f,
                 )  # fmt: skip

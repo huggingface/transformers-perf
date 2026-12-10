@@ -32,8 +32,8 @@ import sys
 
 
 from tperf.common.benchlib import (
-    GPU_NUMA_MAP, ROOT, HF_ENV, HOST, PY, SSH, TF, cmd, cpus_for, die, download_model, env_args, log, push_package,
-    remote_module, run_module, scp_from, ssh, ssh_out, stamp, tune_host,
+    CACHE, GPU_NUMA_MAP, ROOT, HF_ENV, HOST, PY, SSH, TF, cmd, cpus_for, die, download_model, env_args, log, push_package,
+    remote_module, run_module, scp_from, ssh, ssh_out, stamp, tune_host, numactl,
 )  # fmt: skip
 
 
@@ -77,11 +77,11 @@ def main(argv: list[str] | None = None) -> None:
             "--model", model, "--bench-args", bench_args, "--group", group, "--run", i, "--label", label,
         ])  # fmt: skip
         # Fresh torch.compile / Triton caches per run: every run measures a true cold start
-        cc = f"/mnt/cache/compile-cache/{group}-run{i}"
+        cc = f"{CACHE}/compile-cache/{group}-run{i}"
         env = {**HF_ENV, "TORCHINDUCTOR_CACHE_DIR": f"{cc}/inductor", "TRITON_CACHE_DIR": f"{cc}/triton",
                "CUDA_VISIBLE_DEVICES": gpu, "PYTHONPATH": src}  # fmt: skip
         run = [
-            *env_args(env), "numactl", f"--physcpubind={cpus}", f"--membind={node}",
+            *env_args(env), *numactl(cpus, node),
             *remote_module(PY, "common.noise_probe", src), "--cpus", cpus, "--gpu", gpu,
             "--out", f"{rdir}/run{i}/probe.json", "--",
             PY, "-m", "tperf.harness.run_benchmarks", "--output-dir", f"{rdir}/run{i}", "--model-id", model,
@@ -100,17 +100,17 @@ def main(argv: list[str] | None = None) -> None:
             sys.exit(1)
         scp_from(f"{rdir}/run{i}", out, recursive=True)
 
+    # Runs UNSTABLE across each other (a metric above the CoV limit): kept with compare.txt, not published, exit 1
     compare = run_module(
         "generation.compare",
         *sorted(str(p) for p in out.glob("run*") if p.is_dir()),
-        check=True,
         stdout=subprocess.PIPE,
         text=True,
     )
     print(compare.stdout, end="")
     (out / "compare.txt").write_text(compare.stdout)
 
-    if publish_repo:
+    if publish_repo and not compare.returncode:
         log(f"Publishing to {publish_repo}")
         hub_env = env_args({**HF_ENV, "HF_HUB_DISABLE_PROGRESS_BARS": 1})
         published = ssh(
@@ -120,6 +120,8 @@ def main(argv: list[str] | None = None) -> None:
         ).stdout  # fmt: skip
         print(published, end="")
         (out / "publish.txt").write_text(published)
+    if compare.returncode:
+        sys.exit(compare.returncode)
 
 
 if __name__ == "__main__":

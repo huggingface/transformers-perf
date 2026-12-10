@@ -40,6 +40,7 @@ def test_cpus_for_slots_do_not_overlap(monkeypatch):
 
     monkeypatch.setattr(daily.subprocess, "run", lambda *a, **k: P())
     monkeypatch.setattr(daily, "NCORES", 8)
+    monkeypatch.setattr(daily, "allowed_cpus", lambda: set(range(48)))
     assert daily.cpus_for(0, 0) == "1,2,3,4,5,6,7,8"
     assert daily.cpus_for(0, 1) == "9,10,11,12,13,14,15,16"
     assert daily.cpus_for(0, 0, 16) == ",".join(str(c) for c in range(1, 17))
