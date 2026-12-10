@@ -209,7 +209,7 @@ def default_suites() -> list[str]:
     """DAILY_SUITES (this box's, from /opt/bench/tperf.env), else every suite but the opt-in ones."""
     if os.environ.get("DAILY_SUITES"):
         return os.environ["DAILY_SUITES"].split()
-    return [*(s for s in SUITES if s not in OPT_IN), *SERVE_SUITES, "processors"]
+    return [*(s for s in SUITES if s not in OPT_IN), *SERVE_SUITES, "processors", "rustlib"]
 
 
 def slots(suites: list[str], table: dict) -> dict[str, int]:
@@ -487,6 +487,33 @@ for m in {{s['model'] for s in scenarios if s.get('stage', 'processor') != 'proc
             "processors: ", cwd="/tmp", env=pub_env,
         )  # fmt: skip
 
+    def run_rustlib(self) -> bool:
+        """The Rust-library microbenchmarks (tperf.rustlib.run), CPU-only, pinned to node 0, then published. RUNS
+        internal repeats in one tuned process; the GPU is not used."""
+        cpus = cpus_for(0)
+        scen = D / "scenarios/rustlib.jsonl"
+        d = self.out / "rustlib"
+        d.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ, PYTHONPATH=f"{SRC}:{self.w}/src", OMP_NUM_THREADS=str(NCORES))
+        log("rustlib")
+        tune_host()
+        with open(d / "run.log", "w") as logf:
+            rc = subprocess.run(
+                argv("numactl", f"--physcpubind={cpus}", "--membind=0",
+                 *module("rustlib.run"), RUNS, f"{LABEL_PREFIX}-rustlib", "--scenarios", scen, "--out", d),
+                cwd="/tmp", env=env, stdout=logf, stderr=subprocess.STDOUT,
+            ).returncode  # fmt: skip
+        self.stage("rustlib", not rc)
+        if rc or not (d / "rustlib.jsonl").exists():
+            log(f"error: rustlib failed, see {d}/run.log")
+            return False
+        pub_env = dict(env, TRANSFORMERS_DIR=self.w, BENCH_SOURCE="main", BENCH_BRANCH="main")
+        return last_line(
+            [*module("common.record"), "publish-rustlib", d, "--repo", PUBLISH_REPO,
+             "--group", f"{self.stamp}-{LABEL_PREFIX}-rustlib", "--label", f"{LABEL_PREFIX}-rustlib", "--cpus", cpus],
+            "rustlib: ", cwd="/tmp", env=pub_env,
+        )  # fmt: skip
+
     def run(self, suites: list[str]) -> int:
         gpu_suites = [s for s in suites if s in SUITES]
         serve_suites = [s for s in suites if s in SERVE_SUITES]
@@ -510,6 +537,7 @@ for m in {{s['model'] for s in scenarios if s.get('stage', 'processor') != 'proc
             RUNS * len(gpu_batches(gpu_suites, SUITES))
             + RUNS * len(serve_suites)
             + (RUNS if "processors" in suites else 0)
+            + (1 if "rustlib" in suites else 0)
         )
         stages += 1 + (1 if MEMORY_PROFILE and (gpu_suites or serve_suites) else 0)  # publishing, profiles
         print(f"stages {stages}", flush=True)
@@ -520,6 +548,9 @@ for m in {{s['model'] for s in scenarios if s.get('stage', 'processor') != 'proc
                 ok = False
         if "processors" in suites and not self.run_processors():
             log("error: processors failed")
+            ok = False
+        if "rustlib" in suites and not self.run_rustlib():
+            log("error: rustlib failed")
             ok = False
         published = True
         for s in gpu_suites:
@@ -557,7 +588,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("suites", nargs="*", help=f"default: DAILY_SUITES, else {' '.join(default_suites())}")
     a = p.parse_args(argv)
     suites = a.suites or default_suites()
-    unknown = [s for s in suites if s != "processors" and s not in SUITES and s not in SERVE_SUITES]
+    unknown = [s for s in suites if s not in ("processors", "rustlib") and s not in SUITES and s not in SERVE_SUITES]
     if unknown:
         p.error(f"unknown suite(s): {' '.join(unknown)}")
 

@@ -14,6 +14,7 @@ masked). Each run is published by `tperf record publish` (generation) or `tperf 
 
 - `data/<YYYY-MM>/<run_id>.parquet`: one row per (run, scenario)
 - `processors/<YYYY-MM>/<group>.parquet`: multimodal processor and encoder runs, one row per (run, scenario)
+- `rustlib/<YYYY-MM>/<group>.parquet`: Rust-library microbenchmarks (`tperf rustlib run`), one row per (run, scenario): `bench` (tokenize|safetensors), its config (`mode`/`batch_size`/`seq_len`/`tokenizer`, or `loader`/`size_mb`/`cache`), `median_ms`/`cov_pct`, `tokens_per_s` or `mb_per_s`, and `tokenizers_version`/`safetensors_version`
 - `raw/<YYYY-MM>/<run_id>/`: the files the rows were built from (`manifest.json`, `probe.json`, harness results)
 
 A *run* is one harness (`tperf.harness.run_benchmarks`) invocation. Runs repeated back to back share a `group_id`.

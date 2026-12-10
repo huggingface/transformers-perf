@@ -615,6 +615,117 @@ def cmd_publish_processors(a: argparse.Namespace) -> None:
     print(f"published {len(rows)} processor rows from {len(run_dirs)} run(s): {commit.commit_url}")
 
 
+RUSTLIB_CONFIG = ("bench", "mode", "batch_size", "seq_len", "loader", "size_mb", "cache", "tokenizer")
+RUSTLIB_COLUMNS = [
+    *("group_id", "run_id", "run", "label", "source", "started_at", "name"),
+    *("commit_id", "commit_subject", "branch"),
+    *RUSTLIB_CONFIG,
+    *("success", "error", "tokens", "median_ms", "min_ms", "max_ms", "cov_pct", "tokens_per_s", "mb_per_s"),
+    *("tokenizers_version", "safetensors_version"),
+    *("instance_type", "cpu_model", "cpus", "python_version", "torch_version", "transformers_version"),
+]
+
+
+def rustlib_rows(run_dir: Path, a: argparse.Namespace, env: dict) -> list[dict]:
+    """One row per (run, scenario) from a `tperf rustlib run` directory's rustlib.jsonl."""
+    f = run_dir / "rustlib.jsonl"
+    if not f.exists():
+        return []
+    rows = []
+    for r in (json.loads(line) for line in f.read_text().splitlines() if line.strip()):
+        row = {
+            **env,
+            "group_id": a.group,
+            "run": r.get("run"),
+            "run_id": f"{a.group}-run{r.get('run')}",
+            "label": a.label,
+            "started_at": r.get("started_at"),
+            "name": r["name"],
+            "success": r.get("success"),
+            "error": r.get("error"),
+            **{k: r.get(k) for k in RUSTLIB_CONFIG},
+            "tokens": r.get("tokens"),
+            "tokens_per_s": r.get("tokens_per_s"),
+            "mb_per_s": r.get("mb_per_s"),
+            "tokenizers_version": r.get("tokenizers_version"),
+            "safetensors_version": r.get("safetensors_version"),
+        }
+        if r.get("success") and r.get("median_s") is not None:
+            row.update(
+                median_ms=r["median_s"] * 1e3,
+                min_ms=r["min_s"] * 1e3,
+                max_ms=r["max_s"] * 1e3,
+                cov_pct=r.get("cov_pct"),
+            )
+        rows.append(row)
+    return rows
+
+
+def cmd_publish_rustlib(a: argparse.Namespace) -> None:
+    """tperf rustlib runs of one group -> rustlib/<month>/<group>.parquet and the raw files."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    git = lambda *args: sh("git", "-C", TRANSFORMERS_DIR, *args)  # noqa: E731
+    env = {
+        "source": os.environ.get("BENCH_SOURCE", "manual"),
+        "commit_id": git("rev-parse", "HEAD"),
+        "commit_subject": git("log", "-1", "--format=%s"),
+        "branch": os.environ.get("BENCH_BRANCH", ""),
+        "instance_type": instance_type(),
+        "cpu_model": next(
+            (
+                line.split(":", 1)[1].strip()
+                for line in Path("/proc/cpuinfo").read_text().splitlines()
+                if line.startswith("model name")
+            ),
+            "",
+        )
+        if Path("/proc/cpuinfo").exists()
+        else platform.processor(),
+        "cpus": a.cpus,
+        "python_version": platform.python_version(),
+        "torch_version": package_version("torch"),
+        "transformers_version": transformers_version(),
+    }
+    run_dirs = [Path(d) for d in a.run_dirs]
+    rows = [row for d in run_dirs for row in rustlib_rows(d, a, env)]
+    if not rows:
+        sys.exit("no rustlib results found")
+    for r in rows:
+        ms = f"{r['median_ms']:9.3f} ms" if r.get("median_ms") is not None else "FAILED"
+        print(f"{r['run_id']}  {r['name'][:60]:<60} {ms}")
+    if a.dry_run:
+        return
+
+    from huggingface_hub import CommitOperationAdd, HfApi
+
+    types = {
+        "run": pa.int64(),
+        "batch_size": pa.int64(),
+        "seq_len": pa.int64(),
+        "tokens": pa.int64(),
+        "success": pa.bool_(),
+    }
+    floats = ("median_ms", "min_ms", "max_ms", "cov_pct", "tokens_per_s", "mb_per_s", "size_mb")
+    schema = pa.schema(
+        pa.field(c, types.get(c, pa.float64() if c in floats else pa.string())) for c in RUSTLIB_COLUMNS
+    )
+    table = pa.Table.from_pydict({c: [r.get(c) for r in rows] for c in RUSTLIB_COLUMNS}, schema=schema)
+    month = a.group[:4] + "-" + a.group[4:6]
+    local = run_dirs[0].parent / "rustlib-rows.parquet"
+    pq.write_table(table, local)
+    operations = [CommitOperationAdd(f"rustlib/{month}/{a.group}.parquet", str(local))]
+    for d in run_dirs:
+        for f in sorted(p for p in d.rglob("*") if p.is_file()):
+            operations.append(CommitOperationAdd(f"raw/{month}/{a.group}/{d.name}/{f.relative_to(d)}", str(f)))
+    api = HfApi()
+    commit = api.create_commit(
+        a.repo, repo_type="dataset", operations=operations, commit_message=f"Add rustlib runs: {a.group}"
+    )
+    print(f"published {len(rows)} rustlib rows from {len(run_dirs)} run(s): {commit.commit_url}")
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -643,6 +754,14 @@ def main(argv: list[str] | None = None) -> None:
     pp.add_argument("--cpus", default="")
     pp.add_argument("--dry-run", action="store_true")
     pp.set_defaults(func=cmd_publish_processors)
+    pr = sub.add_parser("publish-rustlib")
+    pr.add_argument("run_dirs", nargs="+")
+    pr.add_argument("--repo", required=True)
+    pr.add_argument("--group", required=True, help="<UTC stamp YYYYmmdd-HHMMSS>-<label>")
+    pr.add_argument("--label", required=True)
+    pr.add_argument("--cpus", default="")
+    pr.add_argument("--dry-run", action="store_true")
+    pr.set_defaults(func=cmd_publish_rustlib)
     a = p.parse_args(argv)
     a.func(a)
 

@@ -11,6 +11,7 @@ import argparse
 import json
 import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 from tperf.common.benchlib import ROOT, log, stamp
@@ -83,19 +84,16 @@ def main(argv: list[str] | None = None) -> int:
     synth_dir.mkdir(exist_ok=True)
     log(f"Results: {out}")
 
+    started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     tok_cache: dict = {}
     rows = []
     for run in range(1, a.runs + 1):
         for spec in scenarios:
+            base = {"name": spec["name"], "run": run, "started_at": started_at}
             try:
-                row = {
-                    "name": spec["name"],
-                    "run": run,
-                    "success": True,
-                    **run_scenario(spec, synth_dir, tok_cache, a),
-                }
+                row = {**base, "success": True, **run_scenario(spec, synth_dir, tok_cache, a)}
             except Exception as e:  # one scenario failing does not stop the rest
-                row = {"name": spec["name"], "run": run, "success": False, "error": repr(e)}
+                row = {**base, "success": False, "error": repr(e)}
                 log(f"  {spec['name']} run {run} FAILED: {e!r}")
             rows.append(row)
 
