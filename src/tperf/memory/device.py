@@ -27,7 +27,7 @@ import re
 import traceback
 import warnings
 from bisect import bisect_right
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 
@@ -35,6 +35,37 @@ SYNC_MESSAGE = "synchronizing CUDA operation"  # PyTorch's warning in sync debug
 GPU_CATEGORIES = ("kernel", "gpu_memcpy", "gpu_memset")  # chrome trace "cat" of device activity
 TOP = 15
 STACK_DEPTH = 6  # frames kept per sync site, from the call site outwards
+
+# Kernel-name categories for the prefill/decode breakdown (gemm = weight matmuls, attention = SDPA/flash)
+KERNEL_CATEGORIES = [
+    ("nccl", re.compile(r"nccl", re.I)),
+    ("attention", re.compile(r"flash|fmha|attention|sdpa|efficient|softmax", re.I)),
+    ("gemm", re.compile(r"gemm|gemv|cutlass|xmma|cublas|sm80_|sm86_|ampere_|matmul|splitk|dot", re.I)),
+    ("triton", re.compile(r"^triton_")),
+]
+
+
+def kernel_category(name: str) -> str:
+    for cat, pattern in KERNEL_CATEGORIES:
+        if pattern.search(name):
+            return cat
+    return "other"
+
+
+def categorize_kernels(events: list[dict]) -> dict:
+    """Kernel time by category and the largest kernels, from a chrome trace (stdlib only)."""
+    by_cat_ms: dict[str, float] = defaultdict(float)
+    by_cat_n: Counter = Counter()
+    by_name: dict[str, float] = defaultdict(float)
+    for k in (e for e in events if e.get("ph") == "X" and e.get("cat") == "kernel"):
+        cat = kernel_category(k["name"])
+        dur = k.get("dur", 0) / 1000
+        by_cat_ms[cat] += dur
+        by_cat_n[cat] += 1
+        by_name[k["name"]] += dur
+    busy_us = sum(e - s for s, e in gpu_intervals(events))
+    return {"gpu_busy_ms": busy_us / 1000, "kernels_ms": dict(by_cat_ms), "kernels_n": dict(by_cat_n),
+            "by_name": dict(by_name)}  # fmt: skip
 
 
 def short_path(filename: str) -> str:
@@ -397,8 +428,9 @@ def _gzip(src: Path, dst: Path) -> None:
     src.unlink()
 
 
-def record_device(generate, tokens: int, out: Path) -> dict:
-    """The three generations (generate() runs one, warmed up), their traces written to out -> the device summary."""
+def record_device(generate, tokens: int, out: Path, gen_tokens: int | None = None) -> dict:
+    """The device generations (generate() runs one, warmed up), their traces written to out -> the device summary.
+    generate(n) runs n new tokens; gen_tokens is the scenario's token count, for the prefill/decode kernel split."""
     import torch
     from torch.profiler import ProfilerActivity, profile
 
@@ -411,8 +443,32 @@ def record_device(generate, tokens: int, out: Path) -> dict:
         generate()
         torch.cuda.synchronize()
     prof.export_chrome_trace(str(raw))
-    idle = gpu_idle(_trace(raw), tokens)
+    full_events = _trace(raw)
+    idle = gpu_idle(full_events, tokens)
     _gzip(raw, out / "device_trace.json.gz")
+
+    # Prefill vs decode, by kernel category: one prefill-only generation against the full one above, per decode step.
+    kernels = None
+    steps = (gen_tokens - 1) if gen_tokens else 0
+    if steps > 0:
+        raw_p = out / "device_trace_prefill.json"
+        with profile(activities=[ProfilerActivity.CUDA]) as prof_p, torch.profiler.record_function(REGION):
+            generate(1)
+            torch.cuda.synchronize()
+        prof_p.export_chrome_trace(str(raw_p))
+        prefill = categorize_kernels(_trace(raw_p))
+        raw_p.unlink(missing_ok=True)  # a prefill-only trace, not published
+        full = categorize_kernels(full_events)
+        cats = set(full["kernels_ms"]) | set(prefill["kernels_ms"])
+        decode = {
+            "gpu_busy_ms": (full["gpu_busy_ms"] - prefill["gpu_busy_ms"]) / steps,
+            "kernels_ms": {c: (full["kernels_ms"].get(c, 0) - prefill["kernels_ms"].get(c, 0)) / steps for c in cats},
+            "top": sorted(((n, (full["by_name"].get(n, 0) - prefill["by_name"].get(n, 0)) / steps)
+                           for n in set(full["by_name"]) | set(prefill["by_name"])), key=lambda kv: -kv[1])[:8],
+        }  # fmt: skip
+        prefill["top"] = sorted(prefill["by_name"].items(), key=lambda kv: -kv[1])[:8]
+        prefill.pop("by_name", None)
+        kernels = {"prefill": prefill, "decode_step": decode}
 
     raw = out / "device_trace_host.json"
     with (
@@ -424,7 +480,7 @@ def record_device(generate, tokens: int, out: Path) -> dict:
     prof.export_chrome_trace(str(raw))
     attribution = gap_attribution(_trace(raw))
     _gzip(raw, out / "device_trace_host.json.gz")
-    return {"syncs": syncs, "idle": idle, "attribution": attribution}
+    return {"syncs": syncs, "idle": idle, "attribution": attribution, "kernels": kernels}
 
 
 # ------------------------------------------------------------------------------------------------------------ findings

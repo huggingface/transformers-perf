@@ -49,7 +49,9 @@ h2 { font-size: 17px; margin: 36px 0 4px; }
 select { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; }
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(340px, 100%), 1fr)); gap: 14px; }
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 14px 14px 10px; min-width: 0; }
-.card h3 { font-size: 14px; margin: 0; font-weight: 600; }
+.card h3 { font-size: 14px; margin: 0; font-weight: 600; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .card h3 .warns { display: flex; gap: 6px; font-weight: 400; }
+    .card h3 .warn { font-size: 11px; color: var(--warning); border: 1px solid var(--warning); border-radius: 6px; padding: 0 6px; text-decoration: none; white-space: nowrap; }
 .card .meta { color: var(--muted); font-size: 12px; margin: 2px 0 8px; }
 .headline { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
 .headline .v { font-size: 20px; font-weight: 600; }
@@ -278,7 +280,17 @@ function renderSeries() {
       menu.append(a);
     }
     const card = el("div", { class: "card" });
-    card.append(el("h3", {}, s.scenario), el("div", { class: "meta" }, `${s.model} · ${s.gpu}`));
+    const title = el("h3", {}, s.scenario);
+    // Top-right warning icons: the latest time / memory report with a warning (link to it)
+    const warnTime = s.points.slice().reverse().find((p) => p.time && p.time_warn);
+    const warnMem = s.points.slice().reverse().find((p) => p.memory && p.memory_warn);
+    if (warnTime || warnMem) {
+      const warns = el("span", { class: "warns" });
+      if (warnTime) warns.append(el("a", { href: warnTime.time, target: "_blank", rel: "noopener", class: "warn", title: "Time report warning: " + warnTime.time_warn }, "\u26a0 time"));
+      if (warnMem) warns.append(el("a", { href: warnMem.memory, target: "_blank", rel: "noopener", class: "warn", title: "Memory report warning: " + warnMem.memory_warn }, "\u26a0 mem"));
+      title.append(warns);
+    }
+    card.append(title, el("div", { class: "meta" }, `${s.model} · ${s.gpu}`));
     // processor and encoder cards always show their own metric (call time), not the generation metric picked
     const metric = s.metric || metricSel.value, m = s.metric ? D.series_metrics[s.metric] : D.metrics[metric];
     const withV = s.points.filter((p) => p.values[metric]);
@@ -298,9 +310,12 @@ function renderSeries() {
     card.append(head, chart(s.points, metric, m.unit));
     const latest = s.points[s.points.length - 1];
     const lastReport = s.points.slice().reverse().find((p) => p.memory);
-    if (lastReport) {  // one profiled run per suite and day (its first scenario): what held memory, who allocated it
+    const lastTime = s.points.slice().reverse().find((p) => p.time);
+    if (lastReport || lastTime) {  // one profiled run per suite and day: memory (what held it) and time (prefill/decode kernels)
       const mr = el("div", { class: "meta" });
-      mr.append(el("a", { href: lastReport.memory, target: "_blank", rel: "noopener" }, `Memory report, ${day(lastReport.date)} ↗`));
+      if (lastReport) mr.append(el("a", { href: lastReport.memory, target: "_blank", rel: "noopener" }, `Memory report, ${day(lastReport.date)} ↗`));
+      if (lastReport && lastTime) mr.append(" · ");
+      if (lastTime) mr.append(el("a", { href: lastTime.time, target: "_blank", rel: "noopener" }, `Time report, ${day(lastTime.date)} ↗`));
       card.append(mr);
     }
     if (latest.sync_sources && Object.keys(latest.sync_sources).length) {

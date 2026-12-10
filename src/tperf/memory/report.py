@@ -1017,11 +1017,35 @@ def device_section(device: dict | None, links: dict) -> str:
             "<div class='table-wrap'><table><thead><tr><th class='num'>Share of blocked time</th><th class='num'>"
             f"Calls</th><th>Area</th><th>Call site</th></tr></thead><tbody>{body}</tbody></table></div>"
         )
+    if device.get("kernels"):
+        parts.append(render_kernels(device["kernels"]))
     if links.get("device_trace"):
         parts.append(f"<p class='muted'>Traces for Perfetto (ui.perfetto.dev): <a href='{esc(links['device_trace'])}'>"
                      "GPU only</a>" + (f", <a href='{esc(links['device_trace_host'])}'>host and GPU</a>"
                                        if links.get("device_trace_host") else "") + ".</p>")  # fmt: skip
     return "".join(parts)
+
+
+def render_kernels(kernels: dict) -> str:
+    """Prefill vs one decode step, by kernel category and the largest kernels (tperf.memory.device)."""
+
+    def phase(name: str, p: dict) -> str:
+        rows = "".join(
+            f"<tr><td>{esc(c)}</td><td class='num'>{p['kernels_ms'].get(c, 0):.3f}</td>"
+            f"<td class='num'>{int(p['kernels_n'][c]) if p.get('kernels_n', {}).get(c) is not None else ''}</td></tr>"
+            for c in sorted(p["kernels_ms"], key=lambda c: -p["kernels_ms"][c])
+        )
+        top = "".join(f"<tr><td>{esc(n)}</td><td class='num'>{ms:.3f}</td></tr>" for n, ms in (p.get("top") or [])[:6])
+        return (f"<h4>{esc(name)} — GPU busy {p['gpu_busy_ms']:.3f} ms</h4>"
+                "<div class='table-wrap'><table><thead><tr><th>Kernel category</th><th class='num'>ms</th>"
+                f"<th class='num'>count</th></tr></thead><tbody>{rows}</tbody></table></div>"
+                + ("<div class='table-wrap'><table><thead><tr><th>Top kernels</th><th class='num'>ms</th></tr>"
+                   f"</thead><tbody>{top}</tbody></table></div>" if top else ""))  # fmt: skip
+
+    return ("<h3>Prefill vs decode, by kernel</h3><p class='note'>One prefill-only generation against the full "
+            "generation above (CUDA activity only): the difference, per decode step. gemm is the weight matmuls, "
+            "attention the SDPA/flash kernels.</p>"
+            + phase("Prefill", kernels["prefill"]) + phase("Decode step (per token)", kernels["decode_step"]))
 
 
 def title_of(profile: dict) -> str:
