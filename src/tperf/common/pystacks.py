@@ -66,6 +66,8 @@ AREAS = (
     ("tokenizers", ("/tokenizers/",)),
 )
 NATIVE_AREAS = (
+    ("tokenizers (Rust)", ("tokenizers.abi3", "libtokenizers")),
+    ("safetensors (Rust)", ("_safetensors_rust", "libsafetensors")),
     ("CUDA runtime & driver", ("libcuda", "libcudart", "libnvidia", "libcublas", "libnccl", "libcudnn")),
     ("torch native", ("libtorch", "libc10", "_C.cpython", "libshm")),
     ("Python interpreter", ("libpython", "python3")),

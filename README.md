@@ -99,6 +99,8 @@ MODEL=meta-llama/Llama-2-7b-hf NCORES=6 tperf noise soak --hours 3   # how noisy
                                        #   tperf noise summarize <soak> <soak>)
 MODEL=google/gemma-3-1b-it tperf memory profile 49542   # memory and Python time: results/<ts>-memory/profile/report.html
 MODEL=Qwen/Qwen3-0.6B tperf serve run main      # multi-turn chat against transformers serve (scenarios/serve-*.jsonl)
+tperf rustlib run                      # isolate the Rust libs: tokenizers encode and safetensors load (CPU/disk, local)
+tperf rustlib report --results results/<ts>-run1 --profile <py-spy.folded> --rustlib results/<ts>-rustlib
 tperf --help                           # every command
 ```
 
@@ -110,7 +112,7 @@ rebuilds the dashboard.
 
 ## Layout
 
-- `src/tperf/`: the package, one subpackage per feature (`ab`, `daily`, `processors`, `tp`, `baselines`, ...)
+- `src/tperf/`: the package, one subpackage per feature (`ab`, `daily`, `processors`, `tp`, `baselines`, `rustlib`, ...)
 - `src/tperf/harness/`: the generation benchmark (formerly transformers' `benchmark_v2`), the same copy for every
   commit (`tperf harness run`); its tests are in `tests/harness/`
 - `scenarios/`: benchmark configs; `patches/`: transformers changes A/B-tested before their PR

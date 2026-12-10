@@ -47,6 +47,10 @@ def test_areas():
     assert area_of("libcudart.so.12") == "CUDA runtime & driver"
     assert area_of(f"{SP}/torch/lib/libtorch_cuda.so") == "torch native"
     assert area_of(f"{STDLIB}/json/decoder.py") == "Python, other"
+    # HuggingFace Rust extensions: the compiled .so goes to its Rust area, the Python wrapper stays Python
+    assert area_of(f"{SP}/tokenizers/tokenizers.abi3.so") == "tokenizers (Rust)"
+    assert area_of(f"{SP}/safetensors/_safetensors_rust.abi3.so") == "safetensors (Rust)"
+    assert area_of(f"{SP}/tokenizers/__init__.py") == "tokenizers"
 
 
 def test_summarize_by_phase():

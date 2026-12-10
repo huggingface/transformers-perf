@@ -52,6 +52,11 @@ COMMANDS: dict[str, dict[str, tuple[str, str]]] = {
         "summarize-p2p": ("tperf.baselines.summarize_p2p", "summarize a p2p results directory"),
         "compare": ("tperf.baselines.compare", "run-to-run stability of baselines results directories"),
     },
+    "rustlib": {
+        "run": ("tperf.rustlib.run", "microbenchmark the Rust libs (tokenizers, safetensors) locally, no GPU"),
+        "summarize": ("tperf.rustlib.summarize", "summarize a rustlib results directory"),
+        "report": ("tperf.rustlib.report", "one view of where a run's time goes, Rust layers included"),
+    },
     "host": {
         "tune": ("tperf.host.deploy:tune", "tune the host for low noise: tperf host tune [apply|status|revert]"),
         "install": ("tperf.host.deploy:install", "install CUDA, nvbandwidth, torch, transformers under /opt/bench"),

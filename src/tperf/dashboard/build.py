@@ -40,6 +40,9 @@ METRICS = {
     "itl_h2": ("itl_second_half_ms", "ITL, second half of tokens", "ms", False),
     "tps": ("tokens_per_s", "Throughput", "tok/s", True),
     "cold": ("startup_first_generate_ms", "First generation (cold start)", "ms", False),
+    # tokenize: the fast (Rust) tokenizers encode, timed outside the generation window
+    "tokenize": ("startup_tokenize_ms", "Tokenize (Rust tokenizers)", "ms", False),
+    "tokenize_tps": ("startup_tokenize_tokens_per_s", "Tokenize throughput", "tok/s", True),
     "mem": ("startup_measurement_peak_memory_mb", "Peak memory", "MB", False),
     # Memory and disk, read at phase boundaries (tperf.harness.framework.memory_metrics; dataset card)
     "weights": ("startup_weights_mb", "Model tensors (weights + buffers)", "MB", False),
@@ -94,6 +97,12 @@ DERIVED = {
 PROCESSOR_METRICS = {
     "time": ("Call time", "ms", False),
     "syncs": ("GPU→CPU syncs per call", "syncs", False),
+}
+# Rust library microbenchmarks (tperf rustlib run) on main.html: a tokenize series shows tokens/s, a safetensors series
+# MB/s. These share the series_metrics map with the processor series.
+RUSTLIB_METRICS = {
+    "tok_s": ("Encode throughput", "tok/s", True),
+    "mb_s": ("Load throughput", "MB/s", True),
 }
 DAILY_WINDOW = 7  # daily runs
 MEMORY_DAYS = 14  # daily memory reports copied into the Space (memory/<group>/), the most recent first
@@ -411,6 +420,55 @@ def processor_series(rows: list[dict]) -> list[dict]:
     return every_day(sorted(series, key=lambda s: (order.get(s["group"], 1), s["model"], s["scenario"])))
 
 
+def rustlib_series(rows: list[dict]) -> list[dict]:
+    """Daily `tperf rustlib run` results, one series per scenario, one point per day: the median of the runs' medians and
+    their min-max for the library's throughput (tokens/s for tokenize, MB/s for safetensors)."""
+    daily = [r for r in rows if (r.get("label") or "").startswith("daily-") and r.get("source") == "main"]
+    by_name: dict[str, list[dict]] = defaultdict(list)
+    for r in daily:
+        by_name[r["name"]].append(r)
+    series = []
+    for name, srows in by_name.items():
+        r0 = srows[0]
+        is_tok = r0.get("bench") == "tokenize"
+        metric, field = ("tok_s", "tokens_per_s") if is_tok else ("mb_s", "mb_per_s")
+        groups: dict[str, list[dict]] = defaultdict(list)
+        for r in srows:
+            groups[r["group_id"]].append(r)
+        points = []
+        for gid, g in sorted(groups.items(), key=lambda kv: min(r["started_at"] or "" for r in kv[1])):
+            ok = [r for r in g if r["success"] and num(r.get(field))]
+            point = {
+                "date": min(r["started_at"] or "" for r in g),
+                "commit": g[0]["commit_id"] or "",
+                "subject": g[0].get("commit_subject") or "",
+                "runs": len(g),
+                "failed": len(g) - len(ok),
+                "values": {},
+            }
+            if ok:
+                vals = [r[field] for r in ok]
+                point["values"][metric] = [statistics.median(vals), min(vals), max(vals)]
+            points.append(point)
+        if is_tok:
+            scenario = f"{(r0.get('tokenizer') or '').split('/')[-1]} · b{r0.get('batch_size')} · s{r0.get('seq_len')} · {r0.get('mode')}"
+            where = f"{r0.get('cpu_model') or 'CPU'} · tokenizers {r0.get('tokenizers_version') or ''}"
+        else:
+            scenario = f"{r0.get('size_mb')} MB · {r0.get('loader')} · {r0.get('cache') or 'warm'}"
+            where = f"{r0.get('cpu_model') or 'CPU'} · safetensors {r0.get('safetensors_version') or ''}"
+        series.append({
+            "key": name,
+            "group": "Rust libraries (tokenizers, safetensors)",
+            "metric": metric,
+            "suite": "rustlib",
+            "model": "tokenizers" if is_tok else "safetensors",
+            "scenario": scenario,
+            "gpu": where,
+            "points": points,
+        })  # fmt: skip
+    return every_day(sorted(series, key=lambda s: (s["model"], s["scenario"])))
+
+
 def ab_results(rows: list[dict]) -> list[dict]:
     by_ab: dict[str, list[dict]] = defaultdict(list)
     for r in rows:
@@ -532,8 +590,13 @@ def link_ab_profiles(abs_: list[dict], reports: dict[str, str], days: int = MEMO
     return groups
 
 
-def build(rows: list[dict], proc_rows: list[dict] = (), reports: dict[str, str] | None = None,
-          dataset: str = DATASET) -> dict[str, dict]:  # fmt: skip
+def build(
+    rows: list[dict],
+    proc_rows: list[dict] = (),
+    reports: dict[str, str] | None = None,
+    rust_rows: list[dict] = (),
+    dataset: str = DATASET,
+) -> dict[str, dict]:
     """Page file name -> page data. With `reports` (memory_reports), pages["_memory"] lists the reports to copy."""
     latest = max(rows, key=lambda r: r["started_at"]) if rows else {}
     common = {
@@ -546,6 +609,7 @@ def build(rows: list[dict], proc_rows: list[dict] = (), reports: dict[str, str] 
     if reports:
         link_time_reports(series, time_reports(dataset))
     procs = processor_series(list(proc_rows))
+    rusts = rustlib_series(list(rust_rows))
     abs_ = ab_results(rows)
     memory += link_ab_profiles(abs_, reports or {})
     if reports:
@@ -587,14 +651,15 @@ def build(rows: list[dict], proc_rows: list[dict] = (), reports: dict[str, str] 
             },
             "abs": runs,
         }
-    points = [p for s in series + procs for p in s["points"]]
+    points = [p for s in series + procs + rusts for p in s["points"]]
     last = max(points, key=lambda p: p["date"]) if points else None
     shown = {m for s in series for m in s["metrics"]}
     pages["main.html"] = {
         **common,
         "metrics": {k: v for k, v in common["metrics"].items() if k in shown},
         "series_metrics": {
-            k: {"label": v[0], "unit": v[1], "higher_is_better": v[2]} for k, v in PROCESSOR_METRICS.items()
+            k: {"label": v[0], "unit": v[1], "higher_is_better": v[2]}
+            for k, v in {**PROCESSOR_METRICS, **RUSTLIB_METRICS}.items()
         },
         "page": {
             "kind": "main",
@@ -602,13 +667,13 @@ def build(rows: list[dict], proc_rows: list[dict] = (), reports: dict[str, str] 
             "nav": "main",
             "heading": "transformers main, daily",
         },
-        "series": series + procs,
+        "series": series + procs + rusts,
     }
     pages["index.html"] = {
         **common,
         "page": {"kind": "index", "file": "index.html", "heading": "transformers perf"},
         "main": {
-            "series": len(series) + len(procs),
+            "series": len(series) + len(procs) + len(rusts),
             "days": len({p["date"][:10] for p in points}),
             "last_date": last["date"] if last else None,
             "last_commit": last["commit"] if last else "",
@@ -651,8 +716,13 @@ def main(argv: list[str] | None = None) -> None:
     )
     a = p.parse_args(argv)
 
-    pages = build(load_rows(a.dataset), load_rows(a.dataset, "processors"), memory_reports(a.dataset),
-                  dataset=a.dataset)  # fmt: skip
+    pages = build(
+        load_rows(a.dataset),
+        load_rows(a.dataset, "processors"),
+        memory_reports(a.dataset),
+        load_rows(a.dataset, "rustlib"),
+        dataset=a.dataset,
+    )
     memory = pages.pop("_memory")
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)

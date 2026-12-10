@@ -207,6 +207,7 @@ class BenchmarkRunner:
         # Repeat tokenized text when needed so sequence_length is exact, not just a truncation limit.
         if config.sequence_length < 1:
             raise ValueError("sequence_length must be positive")
+        tokenize_start = time.perf_counter()
         self.inputs = self.tokenizer(
             [DEFAULT_PROMPT for _ in range(config.batch_size)],
             return_tensors="pt",
@@ -214,7 +215,10 @@ class BenchmarkRunner:
             truncation=True,
             return_attention_mask=True,
         )
+        self.tokenize_time = time.perf_counter() - tokenize_start
         input_length = self.inputs["input_ids"].shape[-1]
+        # tokens the fast (Rust) tokenizer produced, before the repeat-to-length padding below
+        self.tokenize_tokens = config.batch_size * input_length
         if input_length == 0:
             raise ValueError("The benchmark prompt tokenized to an empty sequence")
         repeats = (config.sequence_length + input_length - 1) // input_length
@@ -293,7 +297,12 @@ class BenchmarkRunner:
 
             # Startup metrics are read outside the measured generations (timers around whole calls, counters that
             # torch keeps anyway), so collecting them adds no work to the measurements
-            startup = {"load_time": getattr(self, "load_time", None), **getattr(self, "load_memory", {})}
+            startup = {
+                "load_time": getattr(self, "load_time", None),
+                "tokenize_time": getattr(self, "tokenize_time", None),
+                "tokenize_tokens": getattr(self, "tokenize_tokens", None),
+                **getattr(self, "load_memory", {}),
+            }
             host_peak_reset = reset_host_peak()
 
             # Quick validation: try one measurement first to see if this scenario works. This first call is the cold
