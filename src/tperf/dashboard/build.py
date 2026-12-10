@@ -40,6 +40,9 @@ METRICS = {
     "itl_h2": ("itl_second_half_ms", "ITL, second half of tokens", "ms", False),
     "tps": ("tokens_per_s", "Throughput", "tok/s", True),
     "cold": ("startup_first_generate_ms", "First generation (cold start)", "ms", False),
+    # tokenize: the fast (Rust) tokenizers encode, timed outside the generation window
+    "tokenize": ("startup_tokenize_ms", "Tokenize (Rust tokenizers)", "ms", False),
+    "tokenize_tps": ("startup_tokenize_tokens_per_s", "Tokenize throughput", "tok/s", True),
     "mem": ("startup_measurement_peak_memory_mb", "Peak memory", "MB", False),
     # Memory and disk, read at phase boundaries (tperf.harness.framework.memory_metrics; dataset card)
     "weights": ("startup_weights_mb", "Model tensors (weights + buffers)", "MB", False),

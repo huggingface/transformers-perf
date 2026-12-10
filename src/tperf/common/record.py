@@ -35,7 +35,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-SCHEMA_VERSION = 2  # 2: startup_* memory and disk columns
+SCHEMA_VERSION = 3  # 3: tokenize time/throughput columns; 2: startup_* memory and disk columns
 TRANSFORMERS_DIR = os.environ.get("TRANSFORMERS_DIR", "/opt/bench/transformers")
 
 
@@ -147,6 +147,9 @@ def cmd_manifest(a: argparse.Namespace) -> None:
         "torch_cuda": torch.version.cuda or "",
         "transformers_version": transformers_version(),
         "kernels_version": package_version("kernels"),
+        # Rust extension versions: a regression in load or tokenize can be a dependency bump, not a transformers commit
+        "safetensors_version": package_version("safetensors"),
+        "tokenizers_version": package_version("tokenizers"),
         "numa_balancing": sysctl["numa_balancing"],
         "aslr": sysctl["randomize_va_space"],
     }
@@ -204,6 +207,8 @@ MEMORY_COLUMNS = (
 )
 STARTUP_COLUMNS = [
     "startup_load_time_s",
+    "startup_tokenize_ms",
+    "startup_tokenize_tokens_per_s",
     "startup_first_generate_ms",
     "startup_warmup_first_ms",
     "startup_warmup_last_ms",
@@ -223,6 +228,12 @@ def flat_startup(startup: dict) -> dict:
     warmup = startup.get("warmup_latencies") or []
     row = {
         "startup_load_time_s": startup.get("load_time"),
+        "startup_tokenize_ms": ms(startup.get("tokenize_time")),
+        "startup_tokenize_tokens_per_s": (
+            startup["tokenize_tokens"] / startup["tokenize_time"]
+            if startup.get("tokenize_tokens") and startup.get("tokenize_time")
+            else None
+        ),
         "startup_first_generate_ms": ms(startup.get("first_generate_latency")),
         "startup_warmup_first_ms": ms(warmup[0]) if warmup else None,
         "startup_warmup_last_ms": ms(warmup[-1]) if warmup else None,
@@ -415,6 +426,7 @@ COLUMNS = [
     *("instance_type", "cpu_model", "kernel", "gpu_index", "numa_node", "cpus", "gpu_name"),
     *("driver_version", "sm_clock_mhz", "mem_clock_mhz", "power_limit_w", "gpu_temp_c_before"),
     *("python_version", "torch_version", "torch_cuda", "transformers_version", "kernels_version"),
+    *("safetensors_version", "tokenizers_version"),
     *("numa_balancing", "aslr"),
     *flat_probe({}).keys(),
 ]

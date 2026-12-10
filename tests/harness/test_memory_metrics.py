@@ -61,6 +61,14 @@ def test_memory_columns_in_rows_and_schema():
     row = flat_startup({"load_time": 1.0, "weights_mb": 10.0, "measurement_alloc_retries": 0, "weights_dtypes": "x"})
     assert row["startup_weights_mb"] == 10.0 and row["startup_measurement_alloc_retries"] == 0
     assert row["startup_process_gpu_mb"] is None
+    # tokenize columns: ms converts seconds, tokens/s divides; both None-safe
+    tok = flat_startup({"load_time": 1.0, "tokenize_time": 0.5, "tokenize_tokens": 256})
+    assert tok["startup_tokenize_ms"] == 500.0 and tok["startup_tokenize_tokens_per_s"] == 512.0
+    none_tok = flat_startup({"load_time": 1.0})
+    assert none_tok["startup_tokenize_ms"] is None and none_tok["startup_tokenize_tokens_per_s"] is None
+    assert "startup_tokenize_ms" in COLUMNS and "startup_tokenize_tokens_per_s" in COLUMNS
+    # Rust extension versions travel on the manifest and must be known columns (else publish rejects the run)
+    assert "safetensors_version" in COLUMNS and "tokenizers_version" in COLUMNS
     for column in MEMORY_COLUMNS:
         assert f"startup_{column}" in COLUMNS
     import pyarrow as pa
