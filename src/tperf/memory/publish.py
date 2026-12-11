@@ -8,6 +8,7 @@ is the run's group_id, so the dashboard can link a daily point to its report).
 """
 
 import argparse
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -26,18 +27,32 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--group", required=True)
     a = p.parse_args(argv)
 
-    from huggingface_hub import HfApi
+    from huggingface_hub import CommitOperationAdd, HfApi, hf_hub_url
+    from tperf.memory.report import load_python_summary, time_report_page
 
     if not (a.profile_dir / "report.html").exists():
         raise SystemExit(f"no report.html in {a.profile_dir}")
     month = datetime.now(timezone.utc).strftime("%Y-%m")
     path = f"memory/{month}/{a.group}"
-    HfApi().upload_folder(
-        folder_path=str(a.profile_dir),
-        path_in_repo=path,
+    artifacts: dict[str, Path | bytes] = {
+        name: a.profile_dir / name for name in FILES if (a.profile_dir / name).is_file()
+    }
+    if {"time.html", "profile.json", "python.folded"} <= artifacts.keys():
+        stacks = hf_hub_url(a.repo, f"{path}/python.folded", repo_type="dataset")
+        hosted_page = time_report_page(
+            a.profile_dir,
+            json.loads((a.profile_dir / "profile.json").read_text()),
+            load_python_summary(a.profile_dir),
+            public_stacks=stacks,
+        )
+        artifacts["time.html"] = hosted_page.encode("utf-8")
+    operations = [
+        CommitOperationAdd(path_in_repo=f"{path}/{name}", path_or_fileobj=source) for name, source in artifacts.items()
+    ]
+    HfApi().create_commit(
+        operations=operations,
         repo_id=a.repo,
         repo_type="dataset",
-        allow_patterns=FILES,
         commit_message=f"Memory profile {a.group}",
     )
     print(f"memory profile -> {a.repo}/{path}")

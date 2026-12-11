@@ -265,6 +265,42 @@ def test_build_reads_python_summary(tmp_path):
     assert "torch/x.py:1 f" in time and "speedscope" in time and "report.html" in time
 
 
+def test_published_stack_link_loads_the_exact_artifact():
+    from urllib.parse import quote
+
+    from tperf.memory.report import render_time_fragment
+
+    stack = "https://hub.example/datasets/test/resolve/rev/a%20b/python.folded?download=true&x=1"
+    links = {"python_stacks": "python.folded", "public_stacks": stack}
+    body = render_time_fragment({}, {"rate": 100, "groups": []}, links)["body"]
+    assert f"https://www.speedscope.app/#profileURL={quote(stack, safe='')}" in body
+    assert "href='python.folded' download" in body
+    assert "No samples recorded" in body
+    local = render_time_fragment({}, None, {"python_stacks": "python.folded"})["body"]
+    assert "#profileURL=" not in local and "Open the downloaded file" in local
+    assert "speedscope.app" not in render_time_fragment({}, None, {})["body"]
+
+
+def test_publish_builds_hosted_time_page_without_changing_local_report(tmp_path, monkeypatch):
+    from urllib.parse import unquote
+    import pytest
+    from tperf.memory.publish import main
+
+    hub = pytest.importorskip("huggingface_hub")
+    (tmp_path / "report.html").write_text("memory")
+    (tmp_path / "time.html").write_text("local time report")
+    (tmp_path / "profile.json").write_text("{}")
+    (tmp_path / "python.folded").write_text("main;work 1")
+    uploaded = []
+    monkeypatch.setattr(hub.HfApi, "create_commit", lambda self, **kw: uploaded.extend(kw["operations"]))
+    main([str(tmp_path), "--repo", "org/data", "--group", "test-run"])
+    time = next(op for op in uploaded if op.path_in_repo.endswith("/time.html"))
+    stack = next(op for op in uploaded if op.path_in_repo.endswith("/python.folded"))
+    public = hub.hf_hub_url("org/data", stack.path_in_repo, repo_type="dataset")
+    assert "#profileURL=" + public in unquote(time.path_or_fileobj.decode())
+    assert (tmp_path / "time.html").read_text() == "local time report"
+
+
 def test_code_links_to_github_at_the_runs_commit():
     from tperf.memory.report import code, code_refs
 
