@@ -402,6 +402,14 @@
         number.format(copyCount) + ' GPU transfers',
         time(end),
       ].join(' · ');
+      if (window.parent !== window) {
+        new ResizeObserver(() => {
+          const bounds = document.body.getBoundingClientRect();
+          if (bounds.width > 0) {
+            window.parent.postMessage({ type: 'tperf:timeline-height', height: Math.ceil(bounds.height) }, '*');
+          }
+        }).observe(document.body);
+      }
       if (end) {
         new ResizeObserver(draw).observe(document.body);
         window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', draw);
