@@ -855,6 +855,7 @@ def checks_box(found: list[tuple[str, str, str]], passed: list[str]) -> str:
 
 PYTHON_PHASES = ("generations", "first generation", "load", "other")
 LOCAL_FIREFOX_JS = Path(__file__).with_name("local_firefox.js").read_text(encoding="utf-8")
+TIMELINE_RESIZE_JS = Path(__file__).with_name("timeline_resize.js").read_text(encoding="utf-8")
 TIME_RULES = Path(__file__).with_name("time_report.css").read_text(encoding="utf-8")
 
 
@@ -1393,7 +1394,7 @@ def render_time(profile: dict, python: dict | None, links: dict) -> str:
         f"<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' "
         f"content='width=device-width,initial-scale=1'><title>{esc(time_title_of(profile))}</title>"
         f"<style>{TOKENS}{RULES}{TIME_RULES}</style></head><body>{render_time_body(profile, python, links)}"
-        f"<script>{LOCAL_FIREFOX_JS}</script></body></html>"
+        f"<script>{TIMELINE_RESIZE_JS}\n{LOCAL_FIREFOX_JS}</script></body></html>"
     )
 
 

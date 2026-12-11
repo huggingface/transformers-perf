@@ -42,5 +42,5 @@
 .mem.time-report .findings li > div { min-width: 0; overflow-wrap: anywhere; }
 .mem.time-report h1 { overflow-wrap: anywhere; }
 
-.mem .kernel-timeline { display:block; width:100%; height:310px; margin:15px 0; border:1px solid var(--line); border-radius:6px; color-scheme:inherit; }
-@media (max-width:600px) { .mem .kernel-timeline { height:355px; } }
+.mem .kernel-timeline { display:block; box-sizing:border-box; width:100%; height:480px; margin:15px 0; border:1px solid var(--line); border-radius:6px; color-scheme:inherit; }
+@media (max-width:600px) { .mem .kernel-timeline { height:640px; } }
