@@ -12,10 +12,15 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+from tperf.common import firefox_profile
+from tperf.memory import kernel_timeline
+
 
 FILES = [
     *("report.html", "host-flamegraph.html", "profile.json", "gpu_summary.json", "host_summary.json"),
     *("host.memray.bin", "gpu_snapshot.pickle.gz", "python_summary.json", "python.folded", "time.html"),
+    firefox_profile.FILENAME,
+    kernel_timeline.FILENAME,
     *("device_trace.json.gz", "device_trace_host.json.gz"),
 ]
 
@@ -37,13 +42,22 @@ def main(argv: list[str] | None = None) -> None:
     artifacts: dict[str, Path | bytes] = {
         name: a.profile_dir / name for name in FILES if (a.profile_dir / name).is_file()
     }
-    if {"time.html", "profile.json", "python.folded"} <= artifacts.keys():
-        stacks = hf_hub_url(a.repo, f"{path}/python.folded", repo_type="dataset")
+    if {"time.html", "profile.json"} <= artifacts.keys():
+        public_files = {
+            key: hf_hub_url(a.repo, f"{path}/{name}", repo_type="dataset")
+            for key, name in (
+                ("python_stacks", "python.folded"),
+                ("firefox_profile", firefox_profile.FILENAME),
+                ("device_trace", "device_trace.json.gz"),
+                ("device_trace_host", "device_trace_host.json.gz"),
+            )
+            if name in artifacts
+        }
         hosted_page = time_report_page(
             a.profile_dir,
             json.loads((a.profile_dir / "profile.json").read_text()),
             load_python_summary(a.profile_dir),
-            public_stacks=stacks,
+            public_files=public_files,
         )
         artifacts["time.html"] = hosted_page.encode("utf-8")
     operations = [

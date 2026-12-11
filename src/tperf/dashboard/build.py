@@ -693,7 +693,7 @@ def copy_memory_reports(dataset: str, memory: dict[str, str], out: Path) -> None
     for group, directory in memory.items():
         dest = out / "memory" / group
         dest.mkdir(parents=True, exist_ok=True)
-        for name in ("report.html", "host-flamegraph.html", "time.html"):
+        for name in ("report.html", "host-flamegraph.html", "time.html", "kernel-timeline.html"):
             try:
                 local = hf_hub_download(dataset, f"{directory}/{name}", repo_type="dataset")
             except Exception as e:  # a report without a flamegraph (--no-memray) is still a report

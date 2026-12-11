@@ -135,7 +135,7 @@ def test_time_report_without_python_pass_shows_the_device_section(tmp_path):
     (tmp_path / "profile.json").write_text(json.dumps(profile))
     build(tmp_path)
     page = (tmp_path / "time.html").read_text()
-    assert "Does the GPU wait for Python?" in page and "The GPU waits for Python" in page
+    assert "Does the GPU wait for the host?" in page and "The GPU waits for Python" in page
 
 
 def python_summary(top_seconds):

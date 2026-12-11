@@ -415,7 +415,7 @@ def gap_attribution(events: list[dict], min_gap_us: float = 10.0) -> dict | None
 # -------------------------------------------------------------------------------------------------------------- record
 
 
-def _trace(path: Path) -> list[dict]:
+def read_trace(path: Path) -> list[dict]:
     opener = gzip.open if path.suffix == ".gz" else open
     with opener(path, "rt") as f:
         return json.load(f).get("traceEvents", [])
@@ -443,7 +443,7 @@ def record_device(generate, tokens: int, out: Path, gen_tokens: int | None = Non
         generate()
         torch.cuda.synchronize()
     prof.export_chrome_trace(str(raw))
-    full_events = _trace(raw)
+    full_events = read_trace(raw)
     idle = gpu_idle(full_events, tokens)
     _gzip(raw, out / "device_trace.json.gz")
 
@@ -456,7 +456,7 @@ def record_device(generate, tokens: int, out: Path, gen_tokens: int | None = Non
             generate(1)
             torch.cuda.synchronize()
         prof_p.export_chrome_trace(str(raw_p))
-        prefill = categorize_kernels(_trace(raw_p))
+        prefill = categorize_kernels(read_trace(raw_p))
         raw_p.unlink(missing_ok=True)  # a prefill-only trace, not published
         full = categorize_kernels(full_events)
         cats = set(full["kernels_ms"]) | set(prefill["kernels_ms"])
@@ -478,7 +478,7 @@ def record_device(generate, tokens: int, out: Path, gen_tokens: int | None = Non
         generate()
         torch.cuda.synchronize()
     prof.export_chrome_trace(str(raw))
-    attribution = gap_attribution(_trace(raw))
+    attribution = gap_attribution(read_trace(raw))
     _gzip(raw, out / "device_trace_host.json.gz")
     return {"syncs": syncs, "idle": idle, "attribution": attribution, "kernels": kernels}
 

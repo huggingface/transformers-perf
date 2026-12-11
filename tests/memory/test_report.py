@@ -225,7 +225,7 @@ def test_python_section_and_compile_finding(tmp_path):
     found, passed = findings(profile, None, None, python)
     assert any("torch.compile" in title for _, title, _ in found)
     body = render_fragment(profile, None, None, {"python_stacks": "python.folded"}, python)["body"]
-    assert "Python time" in body and "transformers models" in body and "python.folded" in body
+    assert "Sampled host time" in body and "transformers models" in body and "python.folded" in body
     assert "1.875 ms" not in body and "1.88 ms" in body  # wall per token: 1.2 s / 640
     # without a python summary the section says why, and the other findings still run
     assert "No python pass" in render_fragment(profile, None, None, {})["body"]
@@ -244,10 +244,10 @@ def test_time_report_is_its_own_page():
     profile = {"model_id": "org/<m>", "marks": []}
     links = {"time": "time.html", "python_stacks": "python.folded"}
     memory = render_fragment(profile, None, None, links, python)["body"]
-    assert "time.html" in memory and "Python time" not in memory and "torch.compile" not in memory
+    assert "time.html" in memory and "Sampled host time" not in memory and "torch.compile" not in memory
     time = render_time_fragment(profile, python, {"memory": "report.html", "python_stacks": "python.folded"})
     assert time["title"] == "Time profile: org/<m>" and "<script" not in time["body"]
-    assert "&lt;m&gt;" in time["body"] and "report.html" in time["body"] and "Python time" in time["body"]
+    assert "&lt;m&gt;" in time["body"] and "report.html" in time["body"] and "Sampled host time" in time["body"]
     assert "torch.compile" in time["body"]  # the compile finding moved with the python pass
 
 
@@ -262,7 +262,7 @@ def test_build_reads_python_summary(tmp_path):
     html = build(tmp_path).read_text()
     assert "time.html" in html and "torch/x.py:1 f" not in html
     time = (tmp_path / "time.html").read_text()
-    assert "torch/x.py:1 f" in time and "speedscope" in time and "report.html" in time
+    assert "torch/x.py:1 f" in time and "Firefox Profiler" in time and "report.html" in time
 
 
 def test_published_stack_link_loads_the_exact_artifact():
@@ -270,15 +270,15 @@ def test_published_stack_link_loads_the_exact_artifact():
 
     from tperf.memory.report import render_time_fragment
 
-    stack = "https://hub.example/datasets/test/resolve/rev/a%20b/python.folded?download=true&x=1"
-    links = {"python_stacks": "python.folded", "public_stacks": stack}
+    stack = "https://hub.example/datasets/test/resolve/rev/a%20b/host.firefox.json.gz?download=true&x=1"
+    links = {"python_stacks": "python.folded", "firefox_profile": stack}
     body = render_time_fragment({}, {"rate": 100, "groups": []}, links)["body"]
-    assert f"https://www.speedscope.app/#profileURL={quote(stack, safe='')}" in body
+    assert f"https://profiler.firefox.com/from-url/{quote(stack, safe='')}/flame-graph/" in body
     assert "href='python.folded' download" in body
     assert "No samples recorded" in body
-    local = render_time_fragment({}, None, {"python_stacks": "python.folded"})["body"]
-    assert "#profileURL=" not in local and "Open the downloaded file" in local
-    assert "speedscope.app" not in render_time_fragment({}, None, {})["body"]
+    local = render_time_fragment({}, None, {"firefox_profile": "host.firefox.json.gz"})["body"]
+    assert "from-url/" not in local and "Download host stacks" in local
+    assert "profiler.firefox.com" not in render_time_fragment({}, None, {})["body"]
 
 
 def test_publish_builds_hosted_time_page_without_changing_local_report(tmp_path, monkeypatch):
@@ -291,13 +291,14 @@ def test_publish_builds_hosted_time_page_without_changing_local_report(tmp_path,
     (tmp_path / "time.html").write_text("local time report")
     (tmp_path / "profile.json").write_text("{}")
     (tmp_path / "python.folded").write_text("main;work 1")
+    (tmp_path / "host.firefox.json.gz").write_bytes(b"fixture")
     uploaded = []
     monkeypatch.setattr(hub.HfApi, "create_commit", lambda self, **kw: uploaded.extend(kw["operations"]))
     main([str(tmp_path), "--repo", "org/data", "--group", "test-run"])
     time = next(op for op in uploaded if op.path_in_repo.endswith("/time.html"))
-    stack = next(op for op in uploaded if op.path_in_repo.endswith("/python.folded"))
+    stack = next(op for op in uploaded if op.path_in_repo.endswith("/host.firefox.json.gz"))
     public = hub.hf_hub_url("org/data", stack.path_in_repo, repo_type="dataset")
-    assert "#profileURL=" + public in unquote(time.path_or_fileobj.decode())
+    assert "from-url/" + public in unquote(time.path_or_fileobj.decode())
     assert (tmp_path / "time.html").read_text() == "local time report"
 
 
