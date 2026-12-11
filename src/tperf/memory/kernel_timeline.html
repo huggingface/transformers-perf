@@ -1,0 +1,374 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>CUDA kernel timeline</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #fff;
+        --fg: #20242a;
+        --muted: #515a68;
+        --line: #cbd1db;
+        --track: #eef1f5;
+        --accent: #2964c4;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #181b1f;
+          --fg: #e4e6ed;
+          --muted: #a9b0bf;
+          --line: #424956;
+          --track: #252a32;
+          --accent: #91b9ff;
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        padding: 14px;
+        color: var(--fg);
+        background: var(--bg);
+        font:
+          13px/1.45 Inter,
+          system-ui,
+          sans-serif;
+      }
+      h2 {
+        font-size: 16px;
+        margin: 0;
+      }
+      header,
+      .tools,
+      .legend {
+        display: flex;
+        align-items: center;
+        gap: 6px 12px;
+        flex-wrap: wrap;
+      }
+      header {
+        justify-content: space-between;
+      }
+      small,
+      .legend,
+      #window {
+        color: var(--muted);
+      }
+      .tools,
+      .legend {
+        margin-top: 8px;
+      }
+      input,
+      select,
+      button {
+        font: inherit;
+        color: inherit;
+        background: var(--bg);
+        border: 1px solid var(--line);
+        border-radius: 4px;
+        padding: 4px 7px;
+      }
+      button {
+        cursor: pointer;
+      }
+      label {
+        display: inline-flex;
+        gap: 5px;
+        align-items: center;
+      }
+      input[type='range'] {
+        width: 100%;
+        margin: 2px 0;
+        accent-color: var(--accent);
+      }
+      canvas {
+        display: block;
+        width: 100%;
+        touch-action: pan-y;
+      }
+      #overview {
+        height: 30px;
+        margin: 9px 0 0;
+        cursor: crosshair;
+      }
+      #detail {
+        cursor: crosshair;
+      }
+      .swatch {
+        display: inline-block;
+        width: 10px;
+        height: 10px;
+        border-radius: 2px;
+        margin-right: 4px;
+      }
+      #window {
+        font-variant-numeric: tabular-nums;
+      }
+      output {
+        display: block;
+        overflow-wrap: anywhere;
+        min-height: 40px;
+        margin-top: 8px;
+      }
+      :focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 1px;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h2>CUDA kernel timeline</h2>
+      <small id="stats"></small>
+    </header>
+    <canvas id="overview" aria-label="Full kernel capture. Click to center the detail window."></canvas>
+    <input type="range" id="position" min="0" max="10000" value="0" aria-label="Pan across the capture" />
+    <div class="tools">
+      <label
+        >Window
+        <select id="zoom" aria-label="Window">
+          <option value="all">Full capture</option>
+          <option value="100000">100 ms</option>
+          <option value="10000">10 ms</option>
+          <option value="1000" selected>1 ms</option>
+          <option value="100">100 µs</option>
+        </select></label
+      >
+      <span id="window"></span>
+    </div>
+    <canvas
+      id="detail"
+      aria-label="Timestamped kernels by CUDA stream. Use the kernel buttons to inspect events."
+    ></canvas>
+    <div class="legend" id="legend"></div>
+    <div class="tools">
+      <label>Find kernel <input type="search" id="query" placeholder="Name or category" size="18" /></label>
+      <button id="prev" aria-label="Previous matching kernel">Previous</button
+      ><button id="next" aria-label="Next matching kernel">Next</button><small id="matches"></small>
+    </div>
+    <output id="selection" aria-live="polite"
+      >Select a kernel to see its name, start time and duration.</output
+    >
+    <script id="data" type="application/json">
+      __TRACE_DATA__
+    </script>
+    <script>
+      'use strict';
+      const { names, lanes } = JSON.parse(document.getElementById('data').textContent);
+      const el = (id) => document.getElementById(id);
+      const colors = {
+        gemm: '#5395e2',
+        attention: '#b18aea',
+        triton: '#eaa457',
+        nccl: '#d96e8e',
+        other: '#54ad9d',
+      };
+      const number = new Intl.NumberFormat();
+      const time = (us) =>
+        us >= 1000
+          ? (us / 1000).toLocaleString('en-US', { maximumFractionDigits: 3 }) + ' ms'
+          : us.toLocaleString('en-US', { maximumFractionDigits: 3 }) + ' µs';
+      const events = lanes
+        .flatMap((lane, index) =>
+          lane.events.map(([start, duration, name]) => ({ start, duration, name, lane: index })),
+        )
+        .sort((a, b) => a.start - b.start);
+      const end = events.reduce((max, e) => Math.max(max, e.start + e.duration), 0);
+      const groups = new Set(names.map((n) => n[1]));
+      let left = 0,
+        span = Math.min(1000, end),
+        selected = null,
+        matches = events,
+        matchedNames = new Set(names.map((_, i) => i));
+      const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
+      const axis = 104,
+        row = 28,
+        topPad = 22;
+      function canvas(id, height) {
+        const c = el(id),
+          width = c.clientWidth,
+          scale = window.devicePixelRatio || 1;
+        c.style.height = height + 'px';
+        c.width = Math.round(width * scale);
+        c.height = Math.round(height * scale);
+        const ctx = c.getContext('2d');
+        ctx.scale(scale, scale);
+        ctx.font = '11px system-ui';
+        return { ctx, width };
+      }
+      function css(key) {
+        return getComputedStyle(document.documentElement).getPropertyValue(key).trim();
+      }
+      const overviewStrip = document.createElement('canvas');
+      let overviewReady = false;
+      function drawOverview() {
+        const { ctx, width } = canvas('overview', 30);
+        if (width < 1) return;
+        if (!overviewReady || overviewStrip.width !== width) {
+          overviewStrip.width = width;
+          overviewStrip.height = 18;
+          const strip = overviewStrip.getContext('2d');
+          for (const e of events) {
+            strip.fillStyle = colors[names[e.name][1]];
+            strip.fillRect((e.start / end) * width, 0, Math.max(0.35, (e.duration / end) * width), 18);
+          }
+          overviewReady = true;
+        }
+        ctx.fillStyle = css('--track');
+        ctx.fillRect(0, 0, width, 30);
+        ctx.drawImage(overviewStrip, 0, 6);
+        const a = (left / end) * width,
+          b = ((left + span) / end) * width;
+        ctx.fillStyle = 'rgba(16,18,24,.38)';
+        ctx.fillRect(0, 0, a, 30);
+        ctx.fillRect(b, 0, width - b, 30);
+        ctx.strokeStyle = css('--accent');
+        ctx.lineWidth = 2;
+        ctx.strokeRect(clamp(a, 1, width - 2), 1, Math.max(2, b - a - 2), 28);
+      }
+      function draw() {
+        if (!end) return;
+        const { ctx, width } = canvas('detail', topPad + lanes.length * row + 4),
+          plot = Math.max(1, width - axis);
+        drawOverview();
+        for (let i = 0; i <= 3; i++) {
+          const x = axis + (i * plot) / 3;
+          ctx.fillStyle = css('--muted');
+          ctx.textAlign = i === 3 ? 'right' : i === 0 ? 'left' : 'center';
+          ctx.fillText(time(left + (span * i) / 3), x, 14);
+        }
+        ctx.textAlign = 'left';
+        lanes.forEach((lane, i) => {
+          const y = topPad + i * row;
+          ctx.fillStyle = css('--track');
+          ctx.fillRect(axis, y, plot, row - 4);
+          ctx.fillStyle = css('--fg');
+          ctx.fillText(lane.name, 0, y + 16);
+        });
+        for (const e of events) {
+          if (e.start >= left + span) break;
+          if (e.start + e.duration <= left) continue;
+          const x = axis + clamp((e.start - left) / span, 0, 1) * plot;
+          const right = axis + clamp((e.start + e.duration - left) / span, 0, 1) * plot;
+          const y = topPad + e.lane * row;
+          ctx.fillStyle = colors[names[e.name][1]];
+          ctx.globalAlpha = matchedNames.has(e.name) ? 1 : 0.15;
+          ctx.fillRect(x, y + 3, Math.max(0.5, right - x), row - 10);
+          if (right - x > 75 && matchedNames.has(e.name)) {
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(x + 3, y + 3, right - x - 6, row - 10);
+            ctx.clip();
+            ctx.fillStyle = '#101820';
+            ctx.fillText(names[e.name][0].replace(/^void /, ''), x + 4, y + 16);
+            ctx.restore();
+          }
+          if (e === selected) {
+            ctx.globalAlpha = 1;
+            ctx.strokeStyle = css('--fg');
+            ctx.strokeRect(x, y + 2, Math.max(2, right - x), row - 8);
+          }
+        }
+        ctx.globalAlpha = 1;
+        el('window').textContent = time(left) + ' – ' + time(left + span);
+        el('position').disabled = span >= end;
+        el('position').value = end > span ? (left / (end - span)) * 10000 : 0;
+      }
+      function center(t) {
+        left = clamp(t - span / 2, 0, end - span);
+        draw();
+      }
+      function select(e, reveal) {
+        selected = e;
+        if (!e) {
+          el('selection').textContent = 'No kernel at this position.';
+          draw();
+          return;
+        }
+        el('selection').textContent =
+          names[e.name][0] +
+          ' · ' +
+          lanes[e.lane].name +
+          ' · start ' +
+          time(e.start) +
+          ' · duration ' +
+          time(e.duration);
+        if (reveal && (e.start < left || e.start + e.duration > left + span))
+          center(e.start + e.duration / 2);
+        else draw();
+      }
+      el('position').oninput = (e) => {
+        left = ((end - span) * e.target.value) / 10000;
+        draw();
+      };
+      el('zoom').onchange = (e) => {
+        const middle = left + span / 2;
+        span = e.target.value === 'all' ? end : Math.min(end, Number(e.target.value));
+        center(middle);
+      };
+      el('overview').onclick = (e) => center((e.offsetX / el('overview').clientWidth) * end);
+      el('detail').onclick = (e) => {
+        const lane = Math.floor((e.offsetY - topPad) / row),
+          t = left + ((e.offsetX - axis) / (el('detail').clientWidth - axis)) * span;
+        if (e.offsetX >= axis)
+          select(
+            events.find((k) => k.lane === lane && k.start <= t && t < k.start + k.duration),
+            false,
+          );
+      };
+      function step(direction) {
+        const i = matches.indexOf(selected);
+        if (matches.length)
+          select(
+            matches[
+              i < 0
+                ? direction > 0
+                  ? 0
+                  : matches.length - 1
+                : (i + direction + matches.length) % matches.length
+            ],
+            true,
+          );
+      }
+      el('prev').onclick = () => step(-1);
+      el('next').onclick = () => step(1);
+      el('query').oninput = (e) => {
+        const q = e.target.value.trim().toLowerCase();
+        matchedNames = new Set(
+          names.flatMap(([n, cat], i) => ((n + ' ' + cat).toLowerCase().includes(q) ? [i] : [])),
+        );
+        matches = events.filter((k) => matchedNames.has(k.name));
+        el('matches').textContent = q ? number.format(matches.length) + ' matches' : '';
+        el('prev').disabled = el('next').disabled = !matches.length;
+        if (matches.length && q) select(matches[0], true);
+        else {
+          selected = null;
+          el('selection').textContent = q ? 'No matching kernels.' : 'Select a kernel to inspect it.';
+          draw();
+        }
+      };
+      for (const [cat, color] of Object.entries(colors)) {
+        if (!groups.has(cat)) continue;
+        const label = document.createElement('span'),
+          swatch = document.createElement('i');
+        swatch.className = 'swatch';
+        swatch.style.background = color;
+        label.append(swatch, cat);
+        el('legend').append(label);
+      }
+      el('stats').textContent =
+        number.format(events.length) + ' kernels · ' + time(end) + ' from first kernel start';
+      if (end) {
+        new ResizeObserver(draw).observe(document.body);
+        window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', draw);
+        draw();
+      } else {
+        el('selection').textContent = 'No GPU kernel events recorded.';
+        document.querySelectorAll('input,button,select').forEach((e) => (e.disabled = true));
+      }
+    </script>
+  </body>
+</html>

@@ -6,7 +6,7 @@
 Reads profile.json (phase counters, the model's tensors), gpu_snapshot.pickle (the CUDA allocator's history),
 host.memray.bin (memray) and python_summary.json (py-spy, tperf.common.pystacks), each optional. Shows, per device:
 memory over time by category with the phase boundaries, then what held memory at the peak, grouped by the code that
-allocated it, with its stack. With a python pass, also writes time.html (where the Python time went, per phase) and
+allocated it, with its stack. With a python pass, also writes time.html (where sampled host time went, per phase) and
 links it. Also writes host-flamegraph.html (memray's own) next to it when memray is installed.
 
 Only the standard library is needed for the GPU part; the host part imports memray.
@@ -21,6 +21,10 @@ import subprocess
 import sys
 from collections import defaultdict
 from pathlib import Path
+from urllib.parse import quote, urlsplit
+
+from tperf.common import firefox_profile
+from tperf.memory import kernel_timeline
 
 
 MB = 1024**2
@@ -850,7 +854,8 @@ def checks_box(found: list[tuple[str, str, str]], passed: list[str]) -> str:
 # ------------------------------------------------------------------------------------------------------------- Python
 
 PYTHON_PHASES = ("generations", "first generation", "load", "other")
-TOP_FUNCTIONS = 25
+LOCAL_FIREFOX_JS = Path(__file__).with_name("local_firefox.js").read_text(encoding="utf-8")
+TIME_RULES = Path(__file__).with_name("time_report.css").read_text(encoding="utf-8")
 
 
 def python_group(python: dict | None, name: str) -> dict | None:
@@ -861,7 +866,7 @@ def time_bars(items: dict[str, float], total: float) -> str:
     rows = []
     for name, sec in sorted(items.items(), key=lambda kv: -kv[1]):
         pct = sec / total * 100 if total else 0
-        if pct < 0.5:
+        if sec <= 0:
             continue
         rows.append(
             f'<div class="bar-row"><span class="bar-name">{esc(name)}</span>'
@@ -872,74 +877,157 @@ def time_bars(items: dict[str, float], total: float) -> str:
 
 
 def functions_table(rows: list[dict], total: float, tokens: int | None, what: str, refs: dict | None = None) -> str:
-    body = []
-    for r in rows[:TOP_FUNCTIONS]:
-        pct = r["seconds"] / total * 100 if total else 0
-        per_token = f"{r['seconds'] / tokens * 1e3:,.3f}" if tokens else "–"
-        body.append(f"<tr><td class='num'>{r['seconds']:,.3f} s</td><td class='num'>{pct:.1f}%</td>"
-                    f"<td class='num'>{per_token}</td><td>{esc(r['area'])}</td>"
-                    f"<td>{code(r['function'], refs)}</td></tr>")  # fmt: skip
-    return (
-        "<div class='table-wrap'><table><thead><tr><th class='num'>Time</th><th class='num'>Share</th>"
-        f"<th class='num'>ms / token</th><th>Area</th><th>{esc(what)}</th></tr></thead>"
-        f"<tbody>{''.join(body)}</tbody></table></div>"
+    header = (
+        f"<th scope='col'>{esc(what)}</th><th scope='col' class='num'>Share</th>"
+        "<th scope='col' class='num'>Sampled time</th>"
+        + ("<th scope='col' class='num'>ms / token</th>" if tokens else "")
+        + "<th scope='col'>Area</th>"
     )
 
-
-def python_section(python: dict | None, links: dict) -> str:
-    parts = ["<h2>Python time</h2>"]
-    if not python:
-        parts.append("<p class='muted'>No python pass (run without <code>--no-python</code>, with py-spy installed)."
-                     "</p>")  # fmt: skip
-        return "".join(parts)
-    parts.append(
-        f"<p class='note'>py-spy sampled every thread of a separate run at {python['rate']} Hz from outside the "
-        "process (no hooks, no GIL taken), so these durations are close to real ones, though not benchmark timings: "
-        "py-spy uses a CPU. Time inside a C call (a torch "
-        "op, a CUDA synchronization) is charged to the Python line that made it"
-        + (", with native frames below it" if python.get("native") else "")
-        + ". Threads add up: sampled time can exceed wall time. "
-        + (
-            "Each group is a thread of the server, sampled during the measured conversations only (loading and warm-up "
-            "excluded). Per token: the wall time divided by the tokens streamed, prefill included.</p>"
-            if python.get("serve")
-            else "Per token: divided by the tokens the phase generated (batch × new tokens × generations).</p>"
+    def table(entries: list[dict]) -> str:
+        body = []
+        for row in entries:
+            seconds = row["seconds"]
+            pct = seconds / total * 100 if total else 0
+            per_token = f"<td class='num'>{seconds / tokens * 1e3:,.3f}</td>" if tokens else ""
+            body.append(
+                f"<tr><td>{code(row['function'], refs)}</td><td class='num'>{pct:.1f}%</td>"
+                f"<td class='num'>{seconds:,.3f} s</td>{per_token}<td>{esc(row['area'])}</td></tr>"
+            )
+        return (
+            f"<div class='table-wrap'><table><thead><tr>{header}</tr></thead>"
+            f"<tbody>{''.join(body)}</tbody></table></div>"
         )
+
+    first = 8
+    result = table(rows[:first])
+    if len(rows) > first:
+        result += (
+            f"<details class='time-detail'><summary>Show {len(rows) - first} more</summary>"
+            f"{table(rows[first:])}</details>"
+        )
+    return result
+
+
+def time_choices(name: str, legend: str, items: list[tuple[str, str]], css_class: str = "") -> str:
+    """One visible panel per native radio group. Callers escape data in each label and panel."""
+    options = []
+    for index, (label, panel) in enumerate(items):
+        checked = " checked" if index == 0 else ""
+        options.append(
+            f"<label><input type='radio' name='{name}'{checked}>{label}</label><div class='choice-panel'>{panel}</div>"
+        )
+    return f"<fieldset class='choices {css_class}'><legend>{legend}</legend>{''.join(options)}</fieldset>"
+
+
+def firefox_action(profile: str, label: str, view: str) -> str:
+    attrs = f"data-firefox-file='{esc(profile)}' data-view='{view}' target='_blank' rel='noopener'"
+    if urlsplit(profile).scheme in ("http", "https"):
+        viewer = "https://profiler.firefox.com/from-url/" + quote(profile, safe="") + f"/{view}/"
+        return f"<a href='{esc(viewer)}' {attrs}>{esc(label)} in Firefox Profiler ↗</a>"
+    return (
+        f"<a href='https://profiler.firefox.com/' {attrs}>{esc(label)} in Firefox Profiler ↗</a> "
+        f"<a href='{esc(profile)}' download>Download {esc(label.lower())}</a>"
     )
+
+
+def time_actions(links: dict) -> str:
+    actions = []
+    if profile := links.get("firefox_profile"):
+        actions.append(firefox_action(profile, "Host stacks", "flame-graph"))
+        if urlsplit(profile).scheme in ("http", "https"):
+            actions.append(f"<a href='{esc(profile)}' download>Download Firefox profile</a>")
+    if stack := links.get("python_stacks"):
+        actions.append(f"<a href='{esc(stack)}' download>Download folded stacks</a>")
+    if links.get("memory"):
+        actions.append(f"<a href='{esc(links['memory'])}'>Memory report</a>")
+    return f"<nav class='report-actions' aria-label='Profile files'>{''.join(actions)}</nav>" if actions else ""
+
+
+def phase_panel(group: dict, index: int, refs: dict | None) -> str:
+    seconds, tokens, wall = group["seconds"], group.get("tokens"), group.get("wall_seconds")
+    tiles = [tile("Sampled thread time", f"{seconds:,.2f} s", f"{group['samples']:,} samples")]
+    if wall is not None:
+        tiles.append(tile("Elapsed wall time", f"{wall:,.2f} s"))
+        if tokens:
+            tiles.append(tile("Wall time / token", f"{wall / tokens * 1e3:,.2f} ms", f"{tokens:,} generated tokens"))
+    areas = group["by_area"]
+    all_areas = time_bars(areas, seconds)
+    tool = areas.get("(benchmark tool)", 0)
+    workload = {area: duration for area, duration in areas.items() if area != "(benchmark tool)"}
+    workload_seconds = sum(workload.values())
+    if tool and workload_seconds:
+        area_view = (
+            f"<div class='area-filter'><label><input type='checkbox'> Include benchmark tool "
+            f"({tool:,.2f} s)</label><div class='workload-areas'><p class='note'>Share of "
+            f"{workload_seconds:,.2f} s sampled in workload code.</p>{time_bars(workload, workload_seconds)}</div>"
+            f"<div class='all-areas'><p class='note'>Share of all {seconds:,.2f} s sampled.</p>{all_areas}</div></div>"
+        )
+    else:
+        area_view = f"<p class='note'>Share of all {seconds:,.2f} s sampled.</p>{all_areas}"
+    views = [("Code areas", area_view)]
+    for key, label, description in (
+        ("self", "Self time", "Share of all sampled time at each line."),
+        (
+            "inclusive",
+            "Inclusive time",
+            "Share of all sampled time in each function and its callees. Shares can overlap.",
+        ),
+    ):
+        rows = group[key]
+        table = functions_table(rows, seconds, tokens, "Line" if key == "self" else "Function", refs) if rows else ""
+        note = f"{description} Top {len(rows)} recorded." if rows else "No functions recorded."
+        views.append((label, f"<p class='note'>{note}</p>{table}"))
+    return f"<div class='tiles'>{''.join(tiles)}</div>" + time_choices(f"hotspots-{index}", "Breakdown", views)
+
+
+def python_section(python: dict | None, links: dict, *, heading: bool = True) -> str:
+    parts = ["<h2>Sampled host time</h2>"] if heading else []
+    if not python:
+        return "".join(parts) + "<p class='muted'>No python pass. Enable py-spy to collect samples.</p>"
     groups = sorted(python.get("groups", []), key=lambda g: PYTHON_PHASES.index(g["name"])
                     if g["name"] in PYTHON_PHASES else len(PYTHON_PHASES))  # fmt: skip
-    for g in groups:
-        tokens = g.get("tokens")
-        wall = g.get("wall_seconds")
-        tiles = [tile("Sampled", f"{g['seconds']:,.2f} s", f"{g['samples']:,} samples")]
-        if wall:
-            tiles.append(tile("Wall time", f"{wall:,.2f} s", "of the measured conversations" if python.get("serve")
-                              else "between the phase's boundaries"))  # fmt: skip
-        if tokens and wall:
-            tiles.append(tile("Per token", f"{wall / tokens * 1e3:,.2f} ms", f"{tokens:,} tokens"))
-        open_attr = " open" if g["name"] == "generations" else ""
-        parts.append(
-            f"<details class='card' style='margin:10px 0'{open_attr}><summary><strong>{esc(g['name'])}</strong> "
-            f"<span class='muted'>{g['seconds']:,.2f} s sampled</span></summary>"
-            f"<div class='tiles'>{''.join(tiles)}</div>"
-            "<h3>By area of code (innermost frame)</h3>"
-            + time_bars(g["by_area"], g["seconds"])
-            + "<h3>Self: the lines the samples were in</h3>"
-            + functions_table(g["self"], g["seconds"], tokens, "Line", links.get("code"))
-            + "<h3>Inclusive: functions on the stack, and everything they called</h3>"
-            + functions_table(g["inclusive"], g["seconds"], tokens, "Function", links.get("code"))
-            + "</details>"
+    options = [
+        (
+            f"<strong>{esc(g['name'])}</strong><small>{g['seconds']:,.2f} s sampled</small>",
+            phase_panel(g, i, links.get("code")),
         )
-    if links.get("python_stacks"):
-        parts.append(f"<p>All stacks: <a href='{esc(links['python_stacks'])}'>{esc(links['python_stacks'])}</a> "
-                     "(folded stacks: open in <a href='https://www.speedscope.app'>speedscope.app</a>).</p>")  # fmt: skip
+        for i, g in enumerate(groups)
+    ]
+    if python.get("native"):
+        parts.append("<p class='note'>Python and native frames, including Rust and C/C++ when observed.</p>")
+    if options:
+        parts.append(
+            time_choices(
+                "python-group", "Server thread" if python.get("serve") else "Phase", options, "phase-selector"
+            )
+        )
+    else:
+        parts.append("<p class='muted'>No samples recorded.</p>")
+    method = (
+        f"py-spy sampled threads at {esc(python['rate'])} Hz in a separate run. Sampled time adds across threads "
+        "and can exceed wall time. A sample can catch a thread waiting on the GPU. "
+        "Folded stacks preserve counts but discard the order of samples."
+    )
+    if not python.get("native"):
+        method += " Native calls are attributed to the calling Python line."
+    if python.get("serve"):
+        method += " All threads share the measured conversation window and streamed token count, including prefill."
+    parts.append(f"<details class='time-method'><summary>How to read these timings</summary><p>{method}</p></details>")
     return "".join(parts)
 
 
 def device_section(device: dict | None, links: dict) -> str:
     """The device pass (tperf.memory.device): does the GPU wait for Python?"""
+    timeline = (
+        f"<iframe title='CUDA kernel timeline' class='kernel-timeline' loading='lazy' sandbox='allow-scripts' "
+        f"src='{esc(links['kernel_timeline'])}'></iframe>"
+        f"<p><a href='{esc(links['kernel_timeline'])}' target='_blank' rel='noopener'>Open full timeline ↗</a></p>"
+        if links.get("kernel_timeline")
+        else ""
+    )
     if not device or not device.get("idle"):
-        return ""
+        return timeline
     idle, syncs, attribution = device["idle"], device.get("syncs") or {}, device.get("attribution")
     refs = links.get("code")
     per_token = syncs.get("per_token")
@@ -965,18 +1053,17 @@ def device_section(device: dict | None, links: dict) -> str:
         tiles.append(tile("Launches onto an empty queue", f"{launch['empty_queue_share']:.0%}",
                           f"started < 10 µs after launch; median delay {launch['median_us']:,.0f} µs (traced run: "
                           "an upper bound)"))  # fmt: skip
+    busy = 1 - idle["idle_share"]
     parts = [
-        "<h2>Does the GPU wait for Python?</h2>",
-        "<p class='note'>Three more generations, each measuring one thing. Syncs: PyTorch's sync debug mode counts "
-        "every operation that makes the host wait for the GPU (<code>.item()</code>, <code>bool()</code>, "
-        "<code>.cpu()</code> of a CUDA tensor…), at the first frame outside torch; the benchmark tool's own (one per "
-        "generation) are not counted per token. Idle: <code>torch.profiler</code> with GPU activity only. A host "
-        "sync is free while the host is ahead of the GPU; it costs when the GPU then idles while the host prepares "
-        "the next step. In the Python time above, the wait is charged to the line that blocked, which is the GPU "
-        "working, not the cost.</p>",
+        "<h2>Does the GPU wait for the host?</h2>",
+        f"<div class='activity-key'><span><b>{busy:.1%}</b> GPU busy</span>"
+        f"<span><b>{idle['idle_share']:.1%}</b> GPU idle</span></div>"
+        f"<div class='activity-track' aria-hidden='true'><span style='width:{busy:.2%}'></span></div>",
         f"<div class='tiles'>{''.join(tiles)}</div>",
-        "<h3>Idle time by gap length</h3>",
+        timeline,
+        "<details class='time-detail' open><summary>Idle time by gap length</summary>",
         time_bars({k: v / 1e3 for k, v in (idle.get("idle_by_gap_ms") or {}).items()}, idle["idle_ms"] / 1e3),
+        "</details>",
     ]
     sites = syncs.get("sites") or []
     if sites:
@@ -986,9 +1073,9 @@ def device_section(device: dict | None, links: dict) -> str:
             + "</td></tr>"
             for s in sites
         )
-        parts.append("<h3>Where the host syncs</h3><div class='table-wrap'><table><thead><tr><th class='num'>Calls"
+        parts.append("<details class='time-detail'><summary>Where the host syncs</summary><div class='table-wrap'><table><thead><tr><th class='num'>Calls"
                      f"</th><th>Area</th><th>Call site, then its callers</th></tr></thead><tbody>{body}</tbody>"
-                     "</table></div>")  # fmt: skip
+                     "</table></div></details>")  # fmt: skip
     if attribution and attribution.get("functions"):
         body = "".join(
             f"<tr><td class='num'>{f['share']:.0%}</td><td>{esc(f['area'])}</td><td>{code(f['function'], refs)}</td>"
@@ -996,11 +1083,11 @@ def device_section(device: dict | None, links: dict) -> str:
             for f in attribution["functions"]
         )
         parts.append(
-            "<h3>What the host runs while the GPU idles</h3><p class='note'>Python functions' own time inside the "
+            "<details class='time-detail'><summary>What the host runs while the GPU idles</summary><p class='note'>Python functions' own time inside the "
             "GPU's idle gaps (10 µs or longer), from a generation traced with Python stacks. The tracer slows the "
             "host down, so only the shares mean something; the rest of the gaps is time outside Python (C++, the "
             "driver).</p><div class='table-wrap'><table><thead><tr><th class='num'>Share of idle</th><th>Area</th>"
-            f"<th>Function</th></tr></thead><tbody>{body}</tbody></table></div>"
+            f"<th>Function</th></tr></thead><tbody>{body}</tbody></table></div></details>"
         )
     blocking = (attribution or {}).get("blocking") or {}
     if blocking.get("sites"):
@@ -1011,18 +1098,37 @@ def device_section(device: dict | None, links: dict) -> str:
             for b in blocking["sites"]
         )
         parts.append(
-            "<h3>Where the host blocks on the GPU</h3><p class='note'>The host's synchronizations and copies back "
+            "<details class='time-detail'><summary>Where the host blocks on the GPU</summary><p class='note'>The host's synchronizations and copies back "
             "from the GPU in the traced generation, by the Python call site outside torch that made them. Blocking "
             "is the GPU's time showing up on the host: it costs only when the GPU then idles (above).</p>"
             "<div class='table-wrap'><table><thead><tr><th class='num'>Share of blocked time</th><th class='num'>"
-            f"Calls</th><th>Area</th><th>Call site</th></tr></thead><tbody>{body}</tbody></table></div>"
+            f"Calls</th><th>Area</th><th>Call site</th></tr></thead><tbody>{body}</tbody></table></div></details>"
         )
     if device.get("kernels"):
-        parts.append(render_kernels(device["kernels"]))
-    if links.get("device_trace"):
-        parts.append(f"<p class='muted'>Traces for Perfetto (ui.perfetto.dev): <a href='{esc(links['device_trace'])}'>"
-                     "GPU only</a>" + (f", <a href='{esc(links['device_trace_host'])}'>host and GPU</a>"
-                                       if links.get("device_trace_host") else "") + ".</p>")  # fmt: skip
+        parts.append(
+            "<details class='time-detail'><summary>Prefill vs decode, by kernel</summary>"
+            + render_kernels(device["kernels"])
+            + "</details>"
+        )
+    trace_actions = []
+    for key, label in (
+        ("device_trace", "GPU kernels"),
+        ("device_trace_host", "Host and GPU trace"),
+    ):
+        if trace := links.get(key):
+            trace_actions.append(firefox_action(trace, label, "marker-table"))
+            if urlsplit(trace).scheme in ("http", "https"):
+                trace_actions.append(f"<a href='{esc(trace)}' download>Download {esc(key)}.json.gz</a>")
+    if trace_actions:
+        parts.append("<p class='note'>Select a CUDA stream in the trace viewer to inspect individual kernels.</p>")
+        parts.append(f"<nav class='report-actions' aria-label='Device traces'>{' '.join(trace_actions)}</nav>")
+    parts.append(
+        "<details class='time-method'><summary>How GPU activity is measured</summary>"
+        "<p>Separate generations measure GPU activity, host synchronizations, and host attribution. "
+        "The busy and idle shares cover the interval from the first kernel to the last. "
+        "Synchronization counts exclude the benchmark tool. Host stack tracing adds overhead, "
+        "so the attribution tables report shares within that traced run.</p></details>"
+    )
     return "".join(parts)
 
 
@@ -1042,10 +1148,13 @@ def render_kernels(kernels: dict) -> str:
                 + ("<div class='table-wrap'><table><thead><tr><th>Top kernels</th><th class='num'>ms</th></tr>"
                    f"</thead><tbody>{top}</tbody></table></div>" if top else ""))  # fmt: skip
 
-    return ("<h3>Prefill vs decode, by kernel</h3><p class='note'>One prefill-only generation against the full "
-            "generation above (CUDA activity only): the difference, per decode step. gemm is the weight matmuls, "
-            "attention the SDPA/flash kernels.</p>"
-            + phase("Prefill", kernels["prefill"]) + phase("Decode step (per token)", kernels["decode_step"]))
+    return (
+        "<p class='note'>One prefill-only generation against the full "
+        "generation above (CUDA activity only): the difference, per decode step. gemm is the weight matmuls, "
+        "attention the SDPA/flash kernels.</p>"
+        + phase("Prefill", kernels["prefill"])
+        + phase("Decode step (per token)", kernels["decode_step"])
+    )
 
 
 def title_of(profile: dict) -> str:
@@ -1221,6 +1330,7 @@ def render_body(profile: dict, gpu: dict | None, host: dict | None, links: dict,
         )  # fmt: skip
 
     if not links.get("time"):
+        parts.append(time_actions(links))
         parts.append(python_section(python, links))
 
     if links.get("files"):
@@ -1240,7 +1350,7 @@ def render(profile: dict, gpu: dict | None, host: dict | None, links: dict, pyth
     return (
         f"<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' "
         f"content='width=device-width,initial-scale=1'><title>{esc(title_of(profile))}</title>"
-        f"<style>{TOKENS}{RULES}</style></head><body>{render_body(profile, gpu, host, links, python)}</body></html>"
+        f"<style>{TOKENS}{RULES}{TIME_RULES}</style></head><body>{render_body(profile, gpu, host, links, python)}</body></html>"
     )
 
 
@@ -1248,9 +1358,11 @@ def render_time_body(profile: dict, python: dict | None, links: dict) -> str:
     """The time report: the python pass of the profile run, with the same guarantees as render_body (no script, every
     value escaped). links: "memory" (the memory report), "python_stacks" (the folded stacks)."""
     links = {**links, "code": code_refs(profile)}
-    parts = [f"<div class='mem'><h1>{esc(time_title_of(profile))}</h1>", meta_line(profile)]
-    if links.get("memory"):
-        parts.append(f"<p>Where the memory went: <a href='{esc(links['memory'])}'>memory report</a>.</p>")
+    parts = [
+        f"<div class='mem time-report'><h1>{esc(time_title_of(profile))}</h1>",
+        meta_line(profile),
+        time_actions(links),
+    ]
     from tperf.memory.device import device_findings
 
     found, passed = time_findings(python, profile.get("device"))
@@ -1258,8 +1370,19 @@ def render_time_body(profile: dict, python: dict | None, links: dict) -> str:
     found, passed = found + device_found, passed + device_passed
     if found or passed:
         parts.append(checks_box(found, passed))
-    parts.append(python_section(python, links))
-    parts.append(device_section(profile.get("device"), links))
+    device = profile.get("device")
+    gpu_panel = device_section(device, links)
+    if python and gpu_panel:
+        parts.append(
+            time_choices(
+                "time-pass",
+                "Profiling pass",
+                [("Sampled host time", python_section(python, links, heading=False)), ("GPU activity", gpu_panel)],
+            )
+        )
+    else:
+        parts.append(python_section(python, links) if python or not gpu_panel else "")
+        parts.append(gpu_panel)
     parts.append("</div>")
     return "".join(parts)
 
@@ -1269,7 +1392,8 @@ def render_time(profile: dict, python: dict | None, links: dict) -> str:
     return (
         f"<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' "
         f"content='width=device-width,initial-scale=1'><title>{esc(time_title_of(profile))}</title>"
-        f"<style>{TOKENS}{RULES}</style></head><body>{render_time_body(profile, python, links)}</body></html>"
+        f"<style>{TOKENS}{RULES}{TIME_RULES}</style></head><body>{render_time_body(profile, python, links)}"
+        f"<script>{LOCAL_FIREFOX_JS}</script></body></html>"
     )
 
 
@@ -1277,7 +1401,7 @@ def render_time_fragment(profile: dict, python: dict | None, links: dict) -> dic
     """The time report for a host page, like render_fragment: {title, css, body}."""
     return {
         "title": time_title_of(profile),
-        "css": SITE_TOKENS + RULES,
+        "css": SITE_TOKENS + RULES + TIME_RULES,
         "body": render_time_body(profile, python, links),
     }
 
@@ -1289,7 +1413,7 @@ def render_fragment(
     has no script and escapes every value, so the host page can inline it."""
     return {
         "title": title_of(profile),
-        "css": SITE_TOKENS + RULES,
+        "css": SITE_TOKENS + RULES + TIME_RULES,
         "body": render_body(profile, gpu, host, links, python),
     }
 
@@ -1308,6 +1432,21 @@ def load_python_summary(profile_dir: Path) -> dict | None:
     """python_summary.json of a profile directory (absent before the python pass existed, or without py-spy)."""
     path = Path(profile_dir) / "python_summary.json"
     return json.loads(path.read_text()) if path.exists() else None
+
+
+def time_report_page(profile_dir: Path, profile: dict, python: dict | None, public_files: dict | None = None) -> str:
+    links = {} if profile.get("kind") == "serve" else {"memory": "report.html"}
+    if (profile_dir / "python.folded").is_file():
+        links["python_stacks"] = "python.folded"
+    if (profile_dir / firefox_profile.FILENAME).is_file():
+        links["firefox_profile"] = firefox_profile.FILENAME
+    if (profile_dir / kernel_timeline.FILENAME).is_file():
+        links["kernel_timeline"] = kernel_timeline.FILENAME
+    for name in ("device_trace", "device_trace_host"):
+        filename = f"{name}.json.gz"
+        if (profile_dir / filename).is_file():
+            links[name] = filename
+    return render_time(profile, python, {**links, **(public_files or {})})
 
 
 def build(profile_dir: Path) -> Path:
@@ -1351,19 +1490,20 @@ def build(profile_dir: Path) -> Path:
         files.append(("python_summary.json", "the python pass: time by phase, area of code and function"))
     if (profile_dir / "python.folded").exists():
         links["python_stacks"] = "python.folded"
-        files.append(("python.folded", "py-spy's stacks, folded (speedscope.app, flamegraph.pl)"))
+        if python and python.get("rate"):
+            firefox_profile.write_profile(
+                profile_dir / "python.folded", profile_dir / firefox_profile.FILENAME, python["rate"]
+            )
+        files.append(("python.folded", "py-spy's original folded stacks"))
     if python is not None or profile.get("device"):
-        time_links = {} if profile.get("kind") == "serve" else {"memory": "report.html"}  # serve: no memory pass
-        if "python_stacks" in links:
-            time_links["python_stacks"] = "python.folded"
-        for name, key in (
-            ("device_trace.json.gz", "device_trace"),
-            ("device_trace_host.json.gz", "device_trace_host"),
-        ):
+        if (profile_dir / "device_trace.json.gz").is_file():
+            kernel_timeline.write_timeline(
+                profile_dir / "device_trace.json.gz", profile_dir / kernel_timeline.FILENAME
+            )
+        for name in ("device_trace.json.gz", "device_trace_host.json.gz"):
             if (profile_dir / name).exists():
-                time_links[key] = name
                 files.append((name, "the device pass's profiler trace (ui.perfetto.dev)"))
-        (profile_dir / "time.html").write_text(render_time(profile, python, time_links))
+        (profile_dir / "time.html").write_text(time_report_page(profile_dir, profile, python), encoding="utf-8")
         links["time"] = "time.html"
         files.append(("time.html", "the time report: the python pass"))
     out = profile_dir / "report.html"
