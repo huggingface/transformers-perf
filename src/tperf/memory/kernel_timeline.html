@@ -113,6 +113,9 @@
         min-height: 40px;
         margin-top: 8px;
       }
+      #sync-control[hidden] {
+        display: none;
+      }
       :focus-visible {
         outline: 2px solid var(--accent);
         outline-offset: 1px;
@@ -124,7 +127,7 @@
       <h2>CUDA kernel timeline</h2>
       <small id="stats"></small>
     </header>
-    <canvas id="overview" aria-label="Full kernel capture. Click to center the detail window."></canvas>
+    <canvas id="overview" aria-label="Full capture. Click to center the detail window."></canvas>
     <input type="range" id="position" min="0" max="10000" value="0" aria-label="Pan across the capture" />
     <div class="tools">
       <label
@@ -141,17 +144,18 @@
     </div>
     <canvas
       id="detail"
-      aria-label="Timestamped kernels by CUDA stream. Use the kernel buttons to inspect events."
+      aria-label="Kernels, CPU calls and GPU transfers on a shared time axis. Search or step through events below."
     ></canvas>
     <div class="legend" id="legend"></div>
-    <div class="tools">
-      <label>Find kernel <input type="search" id="query" placeholder="Name or category" size="18" /></label>
-      <button id="prev" aria-label="Previous matching kernel">Previous</button
-      ><button id="next" aria-label="Next matching kernel">Next</button><small id="matches"></small>
-    </div>
-    <output id="selection" aria-live="polite"
-      >Select a kernel to see its name, start time and duration.</output
+    <label id="sync-control" hidden
+      ><input type="checkbox" id="sync-lines" checked /> Mark host sync starts</label
     >
+    <div class="tools">
+      <label>Find event <input type="search" id="query" placeholder="Name or category" size="18" /></label>
+      <button id="prev" aria-label="Previous matching event">Previous</button
+      ><button id="next" aria-label="Next matching event">Next</button><small id="matches"></small>
+    </div>
+    <output id="selection" aria-live="polite">Select an event to see its start and duration.</output>
     <script id="data" type="application/json">
       __TRACE_DATA__
     </script>
@@ -165,6 +169,9 @@
         triton: '#eaa457',
         nccl: '#d96e8e',
         other: '#54ad9d',
+        'Host sync': '#ed5358',
+        'CPU copy call': '#ebad54',
+        'GPU transfer': '#52b9cd',
       };
       const number = new Intl.NumberFormat();
       const time = (us) =>
@@ -178,14 +185,22 @@
         .sort((a, b) => a.start - b.start);
       const end = events.reduce((max, e) => Math.max(max, e.start + e.duration), 0);
       const groups = new Set(names.map((n) => n[1]));
+      const syncs = events.filter((e) => names[e.name][1] === 'Host sync');
+      const kernelCount = lanes
+        .filter((lane) => lane.kind === 'kernel')
+        .reduce((n, lane) => n + lane.events.length, 0);
+      const copyCount = lanes
+        .filter((lane) => lane.kind === 'transfer')
+        .reduce((n, lane) => n + lane.events.length, 0);
+      const laneLabel = { kernel: 'Kernels', transfer: 'GPU transfers', host: 'CPU runtime' };
       let left = 0,
         span = Math.min(1000, end),
         selected = null,
         matches = events,
         matchedNames = new Set(names.map((_, i) => i));
       const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
-      const axis = 104,
-        row = 28,
+      const axis = 114,
+        row = 35,
         topPad = 22;
       function canvas(id, height) {
         const c = el(id),
@@ -213,7 +228,14 @@
           const strip = overviewStrip.getContext('2d');
           for (const e of events) {
             strip.fillStyle = colors[names[e.name][1]];
-            strip.fillRect((e.start / end) * width, 0, Math.max(0.35, (e.duration / end) * width), 18);
+            const kind = lanes[e.lane].kind;
+            const y = kind === 'kernel' ? 0 : kind === 'host' ? 10 : 14;
+            strip.fillRect(
+              (e.start / end) * width,
+              y,
+              Math.max(0.35, (e.duration / end) * width),
+              kind === 'kernel' ? 10 : 4,
+            );
           }
           overviewReady = true;
         }
@@ -246,7 +268,9 @@
           ctx.fillStyle = css('--track');
           ctx.fillRect(axis, y, plot, row - 4);
           ctx.fillStyle = css('--fg');
-          ctx.fillText(lane.name, 0, y + 16);
+          ctx.fillText(laneLabel[lane.kind], 0, y + 12);
+          ctx.fillStyle = css('--muted');
+          ctx.fillText(lane.name.replace(/^CPU .* · thread /, 'Thread '), 0, y + 26, axis - 4);
         });
         for (const e of events) {
           if (e.start >= left + span) break;
@@ -273,6 +297,15 @@
           }
         }
         ctx.globalAlpha = 1;
+        if (el('sync-lines').checked) {
+          ctx.fillStyle = colors['Host sync'];
+          for (const e of syncs) {
+            if (e.start >= left + span) break;
+            if (e.start < left) continue;
+            const x = axis + ((e.start - left) / span) * plot;
+            ctx.fillRect(x, topPad - 3, 1, row * lanes.length);
+          }
+        }
         el('window').textContent = time(left) + ' – ' + time(left + span);
         el('position').disabled = span >= end;
         el('position').value = end > span ? (left / (end - span)) * 10000 : 0;
@@ -284,12 +317,14 @@
       function select(e, reveal) {
         selected = e;
         if (!e) {
-          el('selection').textContent = 'No kernel at this position.';
+          el('selection').textContent = 'No event at this position.';
           draw();
           return;
         }
         el('selection').textContent =
           names[e.name][0] +
+          ' · ' +
+          names[e.name][1] +
           ' · ' +
           lanes[e.lane].name +
           ' · start ' +
@@ -300,6 +335,8 @@
           center(e.start + e.duration / 2);
         else draw();
       }
+      el('sync-control').hidden = !syncs.length;
+      el('sync-lines').onchange = draw;
       el('position').oninput = (e) => {
         left = ((end - span) * e.target.value) / 10000;
         draw();
@@ -346,7 +383,7 @@
         if (matches.length && q) select(matches[0], true);
         else {
           selected = null;
-          el('selection').textContent = q ? 'No matching kernels.' : 'Select a kernel to inspect it.';
+          el('selection').textContent = q ? 'No matching events.' : 'Select an event to inspect it.';
           draw();
         }
       };
@@ -359,14 +396,18 @@
         label.append(swatch, cat);
         el('legend').append(label);
       }
-      el('stats').textContent =
-        number.format(events.length) + ' kernels · ' + time(end) + ' from first kernel start';
+      el('stats').textContent = [
+        number.format(kernelCount) + ' kernels',
+        number.format(syncs.length) + ' host syncs',
+        number.format(copyCount) + ' GPU transfers',
+        time(end),
+      ].join(' · ');
       if (end) {
         new ResizeObserver(draw).observe(document.body);
         window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', draw);
         draw();
       } else {
-        el('selection').textContent = 'No GPU kernel events recorded.';
+        el('selection').textContent = 'No kernel, copy or host synchronization events recorded.';
         document.querySelectorAll('input,button,select').forEach((e) => (e.disabled = true));
       }
     </script>
