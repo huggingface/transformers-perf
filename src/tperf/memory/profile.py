@@ -14,6 +14,10 @@ the last generation:
 - device pass (CUDA only): does the GPU wait for Python? host syncs per token with their call sites, the GPU's idle
   share, and the host functions running while it idles (tperf.memory.device) -> profile.json's "device",
   device_trace.json.gz, device_trace_host.json.gz (Perfetto, chrome://tracing)
+- native load pass (--python-native-load): py-spy --native over the load phase only (weights, tokenizer encode: the
+  Rust libraries) -> python-load.folded, whose load phase replaces the python pass's in python_summary.json. Native
+  sampling pauses the process for every sample, which slows deep stacks the most (torch.compile ran 17x slower,
+  generation 9x, load 2x), so the generation phases stay with the python pass, sampled without pausing
 Each pass also reads counters at every phase boundary (tperf.harness.framework.memory_metrics) -> profile.json.
 
 and then writes report.html (tperf.memory.report). Recording slows every allocation down: the timings of the GPU and
@@ -44,6 +48,7 @@ def _tperf_phase_marker(index: int, device: str) -> None:
 
 
 PASSES = ("gpu", "host", "python", "device")  # each pass is its own process: one recorder never measures the other
+NATIVE_LOAD_PASS = "python-load"  # --python-native-load: the load phase alone, py-spy --native
 
 # The python pass's phases: each runs in its own function, so a py-spy sample belongs to the phase on its stack
 PHASE_FUNCTIONS = {
@@ -93,12 +98,15 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     p.add_argument("--no-device", action="store_true", help="skip the device pass (host syncs, GPU idle time)")
     p.add_argument("--python-rate", type=int, default=200, help="py-spy samples per second (default 200)")
-    p.add_argument("--python-native", action="store_true", help="py-spy with native (C/C++) frames: slower sampling")
+    p.add_argument("--python-native", action="store_true", help="py-spy with native (C/C++) frames over the whole "
+                   "python pass: py-spy then pauses the process at every sample, which distorts the phase times")  # fmt: skip
+    p.add_argument("--python-native-load", action="store_true", help="add a short native py-spy pass over the load "
+                   "phase only (Rust tokenizers / safetensors frames), the other phases sampled without pausing")  # fmt: skip
     p.add_argument("--memray-all", action="store_true", help="keep every host allocation (large file; temporal views)")
     p.add_argument("--keep-snapshot", action=argparse.BooleanOptionalAction, default=False,
                    help="also keep the raw gpu_snapshot.pickle (hundreds of MB): gpu_snapshot.pickle.gz, without the "
                    "benchmark tool's frames, is always written")  # fmt: skip
-    p.add_argument("--record", choices=["both", *PASSES], default="both", help=argparse.SUPPRESS)
+    p.add_argument("--record", choices=["both", *PASSES, NATIVE_LOAD_PASS], default="both", help=argparse.SUPPRESS)
     return p.parse_args(argv)
 
 
@@ -117,24 +125,25 @@ def main(argv: list[str] | None = None) -> None:
     errors = []
     from tperf.common import pystacks
 
-    for name in PASSES:
+    native_load = a.python_native_load and not a.python_native and not a.no_python
+    for name in (*PASSES, NATIVE_LOAD_PASS):
         if (
             (name == "host" and a.no_memray)
             or (name == "python" and a.no_python)
             or (name == "device" and a.no_device)
+            or (name == NATIVE_LOAD_PASS and not native_load)
         ):
             continue
         command = [sys.executable, "-m", "tperf.memory.profile", *argv, "--record", name]
-        if name == "python":
+        if name in ("python", NATIVE_LOAD_PASS):
             pyspy = pystacks.find_pyspy(sys.executable)
             if pyspy is None:
-                print("py-spy is not installed: no python pass (pip install py-spy)", file=sys.stderr)
+                print(f"py-spy is not installed: no {name} pass (pip install py-spy)", file=sys.stderr)
                 continue
-            folded = a.out / "python.folded"
+            folded = a.out / f"{name}.folded"
             folded.unlink(missing_ok=True)
-            command = (
-                pystacks.record_command(folded, rate=a.python_rate, native=a.python_native, pyspy=pyspy) + command
-            )
+            native = a.python_native or name == NATIVE_LOAD_PASS
+            command = pystacks.record_command(folded, rate=a.python_rate, native=native, pyspy=pyspy) + command
         print(f"{name} pass", file=sys.stderr, flush=True)
         rc = subprocess.run(command).returncode
         if rc:
@@ -149,7 +158,10 @@ def main(argv: list[str] | None = None) -> None:
             profile[key] = passes["gpu"].get(key)
     if "python" in passes:
         profile["python_marks"] = passes["python"]["marks"]
-        write_python_summary(a, passes["python"])
+        native_pass = a.out / f"profile.{NATIVE_LOAD_PASS}.json"
+        write_python_summary(
+            a, passes["python"], json.loads(native_pass.read_text()) if native_pass.exists() else None
+        )
     if passes.get("device", {}).get("device"):
         profile["device"] = passes["device"]["device"]
     profile["passes"] = sorted(passes)
@@ -163,9 +175,10 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(f"scenario failed: {profile['error']} (report written with what was recorded)")
 
 
-def write_python_summary(a: argparse.Namespace, python_pass: dict) -> None:
+def write_python_summary(a: argparse.Namespace, python_pass: dict, native_load_pass: dict | None = None) -> None:
     """python_summary.json from python.folded: per phase, where the time went, with the phase's wall time and the
-    tokens it generated (for per-token figures)."""
+    tokens it generated (for per-token figures). With the native load pass, its load phase (native frames: Rust,
+    C/C++) replaces the python pass's, marked "native"."""
     from tperf.common import pystacks
 
     folded = a.out / "python.folded"
@@ -181,6 +194,28 @@ def write_python_summary(a: argparse.Namespace, python_pass: dict) -> None:
     for g in summary["groups"]:
         g["wall_seconds"] = wall_of.get(g["name"])
         g["tokens"] = tokens_of.get(g["name"])
+    native_folded = a.out / f"{NATIVE_LOAD_PASS}.folded"
+    if native_load_pass is not None and native_folded.exists():
+        native = pystacks.summarize(
+            pystacks.parse_raw(native_folded.read_text()), a.python_rate, phases=PHASE_FUNCTIONS
+        )
+        load = next((g for g in native["groups"] if g["name"] == "load"), None)
+        if load is not None:
+            nmarks = native_load_pass.get("marks") or []
+            load["wall_seconds"] = next(
+                (
+                    (cur["time_ms"] - prev["time_ms"]) / 1e3
+                    for prev, cur in zip(nmarks, nmarks[1:])
+                    if cur["name"] == "loaded"
+                ),
+                None,
+            )
+            load["tokens"] = None
+            load["native"] = True
+            summary["groups"] = [load if g["name"] == "load" else g for g in summary["groups"]]
+            if not any(g["name"] == "load" for g in summary["groups"]):
+                summary["groups"].append(load)
+            summary["native_load"] = True
     summary["native"] = a.python_native
     summary["iterations"] = a.python_iterations
     (a.out / "python_summary.json").write_text(json.dumps(summary, indent=1))
@@ -204,6 +239,10 @@ def scenario_config(a: argparse.Namespace):
         "sequence_length": a.sequence_length,
         "num_tokens_to_generate": a.num_tokens_to_generate,
     })  # fmt: skip
+
+
+class _LoadOnly(Exception):
+    """Ends the native load pass after the load phase."""
 
 
 def record(a: argparse.Namespace) -> None:
@@ -265,6 +304,8 @@ def record(a: argparse.Namespace) -> None:
             _tperf_phase_load(runner, a.model_id, config)
             mark("loaded")
             weights = model_breakdown(runner.model)
+            if a.record == NATIVE_LOAD_PASS:  # the load phase is all this pass samples
+                raise _LoadOnly
             _tperf_phase_first_generation(runner, config)
             mark("first generation")
             if a.record == "device":
@@ -286,6 +327,8 @@ def record(a: argparse.Namespace) -> None:
             else:
                 _tperf_phase_generations(runner, config, iterations)
             mark("generations")
+    except _LoadOnly:
+        pass
     except Exception as e:  # keep what was recorded: the report shows how far it got
         error = repr(e)
         if runner.model is not None:

@@ -351,7 +351,7 @@ class Daily:
                 proc = subprocess.Popen(
                     argv(*pin(cpus_for(node, slot[s]), node),
                      *module("memory.profile"),
-                     "--model-id", model, "--out", d, "--no-keep-snapshot", "--python-native", *keep,
+                     "--model-id", model, "--out", d, "--no-keep-snapshot", "--python-native-load", *keep,
                      *(["--config-file", scen, "--scenario-index", 0] if scen else [])),
                     cwd="/tmp", env=env, stdout=logf, stderr=subprocess.STDOUT,
                 )  # fmt: skip
@@ -386,7 +386,7 @@ class Daily:
                     argv(*pin(cpus_for(node), node),
                      *module("serve.bench"), "--model-id", model, "--out", d / "serve", "--python", PY,
                      "--commit", self.sha, "--config-file", scen, "--scenario-index", names.index(name),
-                     "--profile", "--profile-native"),
+                     "--profile"),
                     **io,
                 ).returncode  # fmt: skip
                 if not rc:
