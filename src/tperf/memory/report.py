@@ -997,6 +997,9 @@ def python_section(python: dict | None, links: dict, *, heading: bool = True) ->
     ]
     if python.get("native"):
         parts.append("<p class='note'>Python and native frames, including Rust and C/C++ when observed.</p>")
+    elif python.get("native_load"):
+        parts.append("<p class='note'>Load: Python and native frames (Rust, C/C++), from a separate run of the load "
+                     "sampled with native stacks. Other phases: Python frames only.</p>")  # fmt: skip
     if options:
         parts.append(
             time_choices(

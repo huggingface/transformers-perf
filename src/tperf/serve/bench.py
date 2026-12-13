@@ -331,7 +331,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--request-timeout", type=float, default=600)
     p.add_argument("--profile", action="store_true", help="py-spy on the server during the measured conversations")
     p.add_argument("--profile-rate", type=int, default=100, help="py-spy samples per second (default 100)")
-    p.add_argument("--profile-native", action="store_true", help="py-spy with native (C/C++) frames")
+    p.add_argument("--profile-native", action="store_true", help="py-spy with native (C/C++) frames: py-spy then pauses the server at every sample, so the latencies "
+                   "of a native-profiled run are not comparable")  # fmt: skip
     p.add_argument("--commit", default=None, help="transformers commit, for the record")
     a = p.parse_args(argv)
     if a.config_file:  # the scenario's fields are defaults: explicit arguments win
