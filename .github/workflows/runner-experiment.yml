@@ -70,8 +70,9 @@ jobs:
           # CPU speed outside the benchmark cores: fixed Python work per 100 ms window, on one core of the runner
           # container (not dind's cpuset), with wall-clock timestamps; plus /proc/cpuinfo MHz once a second
           import json, os, sys, time
-          core = int(sys.argv[2])
+          core = max(os.sched_getaffinity(0))  # the runner container's cores differ per group; not core 0 (IRQs)
           os.sched_setaffinity(0, {core})
+          print(f"probe on cpu {core}", flush=True)
           out, last = open(sys.argv[1], "w"), 0.0
           def mhz():
               vals, cpu = {}, None
@@ -127,6 +128,51 @@ jobs:
           for phase, threads in (("A", default), ("B", 1), ("C", default)):
               print(f"phase {phase}: {threads} torch thread(s)", flush=True)
               run(phase, threads, iters)
+          # Phase D: the same decode by hand, each token split into CPU dispatch (forward + argmax return, kernels
+          # queued) and the wait for the GPU (.item()); every 8 tokens, on this same thread, a pure-Python loop (CPU
+          # speed) and 200 empty CUDA launches (launch path), each timed.
+          from transformers import DynamicCache
+          torch.set_num_threads(default)
+          tiny = torch.zeros(1, device="cuda")
+          def py_probe():
+              t0 = time.perf_counter()
+              for _ in range(20000):
+                  pass
+              return (time.perf_counter() - t0) * 1e3
+          def launch_probe():
+              torch.cuda.synchronize()
+              t0 = time.perf_counter()
+              for _ in range(200):
+                  tiny.add_(1)
+              t1 = time.perf_counter()
+              torch.cuda.synchronize()
+              return (t1 - t0) * 1e3
+          print("phase D: manual decode with dispatch/wait split", flush=True)
+          for i in range(iters):
+              toks = []
+              with torch.inference_mode():
+                  try:
+                      cache = DynamicCache(config=model.config)
+                  except TypeError:
+                      cache = DynamicCache()
+                  out = model(input_ids=ids, past_key_values=cache, use_cache=True)
+                  nxt = out.logits[:, -1].argmax(-1, keepdim=True)
+                  nxt.item()
+                  probes = None
+                  for k in range(127):
+                      if k % 8 == 0:
+                          probes = (py_probe(), launch_probe())
+                      t0 = time.perf_counter()
+                      out = model(input_ids=nxt, past_key_values=out.past_key_values, use_cache=True)
+                      nxt = out.logits[:, -1].argmax(-1, keepdim=True)
+                      t1 = time.perf_counter()
+                      nxt.item()
+                      t2 = time.perf_counter()
+                      toks.append({"t": t2, "dispatch_ms": (t1 - t0) * 1e3, "wait_ms": (t2 - t1) * 1e3,
+                                   "py_ms": probes[0], "launch_ms": probes[1]} if k % 8 == 0 else
+                                  {"t": t2, "dispatch_ms": (t1 - t0) * 1e3, "wait_ms": (t2 - t1) * 1e3})
+              out_line = {"phase": "D", "iter": i, "threads": default, "tokens": toks}
+              open(sys.argv[1].replace(".jsonl", "-split.jsonl"), "a").write(json.dumps(out_line) + "\n")
           EOF
           cat > "$DIAG/analyze.py" <<'EOF'
           import bisect, json, statistics as st, sys
@@ -174,6 +220,26 @@ jobs:
               cov = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
               r = cov / (sum((x - mx) ** 2 for x in xs) * sum((y - my) ** 2 for y in ys)) ** 0.5
               print(f"per-iteration correlation (mean ms/token vs probe rate): r = {r:+.2f}")
+          import os
+          split = f"{diag}/decode-split.jsonl"
+          if os.path.exists(split):
+              rows = [tk for l in open(split) for tk in json.loads(l)["tokens"]]
+              walls = [r["dispatch_ms"] + r["wait_ms"] for r in rows]
+              qs = sorted(walls)
+              thr_d = qs[len(qs) // 10] * 1.025
+              print(f"\n### Phase D: manual decode, per token (fast below {thr_d:.2f} ms)\n")
+              print("| mode | tokens | dispatch ms | wait-for-GPU ms | Python probe ms | 200 launches ms |")
+              print("|---|---|---|---|---|---|")
+              for name, sel in (("fast", lambda w: w <= thr_d), ("slow", lambda w: w > thr_d)):
+                  rs = [r for r, w in zip(rows, walls) if sel(w)]
+                  pr = [r for r in rs if "py_ms" in r]
+                  if not rs:
+                      continue
+                  print(f"| {name} | {len(rs)} | {st.median(r['dispatch_ms'] for r in rs):.2f} | "
+                        f"{st.median(r['wait_ms'] for r in rs):.2f} | "
+                        f"{st.median(r['py_ms'] for r in pr) if pr else float('nan'):.3f} | "
+                        f"{st.median(r['launch_ms'] for r in pr) if pr else float('nan'):.3f} |")
+              print()
           rates = sorted(p["rate"] for p in probe)
           print(f"probe rate over the job: p5 {rates[len(rates) // 20]:.0f}, median {st.median(rates):.0f}, "
                 f"p95 {rates[19 * len(rates) // 20]:.0f}")
@@ -193,12 +259,12 @@ jobs:
 
       - name: Decode with the CPU probe running
         run: |
-          python3 "$DIAG/probe.py" "$DIAG/probe.jsonl" 7 &
+          python3 "$DIAG/probe.py" "$DIAG/probe.jsonl" &
           probe=$!
           docker run --rm --gpus all --shm-size=8g -v "$DIAG:/diag" -v "$DIAG/cache:/opt/bench/cache" \
             -e HF_HOME=/opt/bench/cache/hf -e HF_HUB_OFFLINE=1 -e MODEL \
             "$IMAGE" /opt/bench/tbv2-venv/bin/python /diag/decode.py /diag/decode.jsonl
-          kill "$probe"
+          kill "$probe" || true
 
       - name: Analyze
         if: always()
