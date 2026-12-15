@@ -52,3 +52,9 @@ container itself sits on the housekeeping cores. So tperf runs in a `docker run`
 `TPERF_CONTAINER=1` (it is tuned from outside, like a pod: no `KUBERNETES_SERVICE_HOST` reaches a dind container) and
 the checkout's `src/` mounted over `/opt/bench/src`. A privileged `pod_tune.py serve` container shares the tuner socket
 volume. See `.github/workflows/runner-experiment.yml` (manual, one GPU, publishes nothing).
+
+`.github/workflows/daily.yml` runs the daily there (03:00 UTC, every suite on the one GPU in turn, the tensor parallel
+suite left out) and publishes it like a bench box. The container cannot reach the EC2 metadata service, so the rows'
+`instance_type` comes from `TPERF_INSTANCE_TYPE`; the dashboard's box list matches it. The Hub token (write on the
+dataset, read on the gated models) is the `HF_TOKEN` secret of the `bench-publish` environment, which only `main` may
+use.
