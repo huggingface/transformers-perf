@@ -32,6 +32,7 @@ import platform
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 
@@ -299,7 +300,7 @@ def record(a: argparse.Namespace) -> None:
     weights: dict = {}
     device_summary = None
     try:
-        with torch.no_grad():
+        with torch.no_grad(), ExitStack() as capture_context:
             mark("start")
             _tperf_phase_load(runner, a.model_id, config)
             mark("loaded")
@@ -310,10 +311,8 @@ def record(a: argparse.Namespace) -> None:
             if a.record == "device" and cuda and config.compile_config is not None:
                 from tperf.memory.kernel_provenance import capture_hub_nodes
 
-                with capture_hub_nodes(torch) as graph_capture:
-                    _tperf_phase_first_generation(runner, config)
-            else:
-                _tperf_phase_first_generation(runner, config)
+                graph_capture = capture_context.enter_context(capture_hub_nodes(torch))
+            _tperf_phase_first_generation(runner, config)
             mark("first generation")
             if a.record == "device":
                 if cuda:
