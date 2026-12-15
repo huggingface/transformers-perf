@@ -55,9 +55,12 @@ DATASET = CONFIG.get("hub", {}).get("dataset", "hf-internal-testing/transformers
 # The results are browsed in the Transformers CI dashboard (/benchmarks), which reads the dataset; the old static Space
 # is rebuilt only when one is configured
 DASHBOARD_SPACE = CONFIG.get("hub", {}).get("dashboard_space", "")
-LOCAL = HOST == "local"  # this machine is the bench box (the worker in a pod)
+LOCAL = HOST == "local"  # this machine is the bench box (the worker in a pod, or a CI job container)
+# A container tuned from outside (a Kubernetes pod, or TPERF_CONTAINER=1: a GitHub Actions job container on a bench
+# runner): no root, the page cache is dropped by a tuner sidecar (tperf/host/pod_tune.py), never by prepare.py
+IN_CONTAINER = bool(os.environ.get("KUBERNETES_SERVICE_HOST") or os.environ.get("TPERF_CONTAINER"))
 # the bench box is a pod: reached with kubectl exec, or this one
-KUBE = HOST.startswith("k8s://") or (LOCAL and bool(os.environ.get("KUBERNETES_SERVICE_HOST")))
+KUBE = HOST.startswith("k8s://") or (LOCAL and IN_CONTAINER)
 SSH = [sys.executable, str(PKG_SRC / "tperf/common/kexec.py")] if KUBE or LOCAL else ["ssh", "-o", "BatchMode=yes"]
 # Caches on the host (Hub downloads, compile caches): an instance-store mount on a VM; inside a pod, its own disk
 CACHE = CONFIG.get("host", {}).get("cache") or ("/opt/bench/cache" if KUBE else "/mnt/cache")

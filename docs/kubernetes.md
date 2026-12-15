@@ -44,3 +44,11 @@ What tperf adapts to by itself in a pod:
 - **The daily run and the worker**: `tperf bisect worker` with `HOST=local` and `DAILY_AT_UTC` runs both, as the pod's
   main process (no systemd units, no `tperf deploy`: a new tperf is a new image). `HF_TOKEN_PATH` and
   `BISECT_TOKEN_FILE` point at mounted secrets.
+
+## GitHub Actions bench runners
+
+The bench runner groups run a job's containers through dind, on the pod's exclusive cpuset and GPU; the runner
+container itself sits on the housekeeping cores. So tperf runs in a `docker run` of the bench image, with
+`TPERF_CONTAINER=1` (it is tuned from outside, like a pod: no `KUBERNETES_SERVICE_HOST` reaches a dind container) and
+the checkout's `src/` mounted over `/opt/bench/src`. A privileged `pod_tune.py serve` container shares the tuner socket
+volume. See `.github/workflows/runner-experiment.yml` (manual, one GPU, publishes nothing).

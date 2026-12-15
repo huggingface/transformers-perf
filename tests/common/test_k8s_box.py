@@ -89,3 +89,21 @@ def test_daily_cpus_for_in_a_pod(monkeypatch):
     assert daily.pin("1,2", 0) == ["numactl", "--physcpubind=1,2"]
     monkeypatch.setattr(daily, "allowed_cpus", lambda: set(range(16)))
     assert daily.cpus_for(0, cores=3) == "1,2,3"  # a VM: core 0 is housekeeping
+
+
+def test_tperf_container_counts_as_a_pod(monkeypatch):
+    # a GitHub Actions job container on a bench runner sets TPERF_CONTAINER: tuned from outside, like a pod
+    import importlib
+
+    monkeypatch.setenv("HOST", "local")
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    monkeypatch.setenv("TPERF_CONTAINER", "1")
+    try:
+        lib = importlib.reload(benchlib)
+        assert lib.KUBE and lib.IN_CONTAINER and lib.CACHE == "/opt/bench/cache"
+        monkeypatch.delenv("TPERF_CONTAINER")
+        lib = importlib.reload(benchlib)
+        assert not lib.KUBE and lib.LOCAL
+    finally:
+        monkeypatch.undo()
+        importlib.reload(benchlib)
