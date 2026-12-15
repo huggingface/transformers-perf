@@ -22,9 +22,10 @@ with py-spy on the server, tperf.serve.bench --profile -> tperf.serve.report), p
 the dataset and linked from the dashboard's daily points. MEMORY_PROFILE=0 skips them; a failed profile is logged and
 fails nothing.
 Skipped (exit 0) if a benchmark is already running on the host.
-In a bench pod (KUBERNETES_SERVICE_HOST set, see docs/kubernetes.md): the host is tuned by its node, and the per-run
-page-cache drop is asked of the pod's tuner sidecar (tperf/host/pod_tune.py) when it has one; cores come from the
-pod's cpuset; caches live under BENCH_CACHE (default /opt/bench/cache, /mnt/cache on a VM).
+In a bench pod (KUBERNETES_SERVICE_HOST set, see docs/kubernetes.md) or a CI job container (TPERF_CONTAINER=1): the
+host is tuned by its node, and the per-run page-cache drop is asked of the pod's tuner sidecar
+(tperf/host/pod_tune.py) when it has one; cores come from the pod's cpuset; caches live under BENCH_CACHE (default
+/opt/bench/cache, /mnt/cache on a VM).
 Progress, for `tperf bisect worker` (which starts this run at 03:00 UTC and shows it in the dashboard's Bench queue):
 a line "stages <n>" once the stages are known, then "stage <ok|failed>: <label>" as each one ends.
 
@@ -63,7 +64,7 @@ LABEL_PREFIX = os.environ.get("LABEL_PREFIX") or "daily"  # rows are <prefix>-<s
 NCORES = int(os.environ.get("NCORES") or 8)
 GPU_NUMA_MAP = [int(n) for n in (os.environ.get("GPU_NUMA_MAP") or "0 0 0 0 1 1 1 1").split()]
 MEMORY_PROFILE = os.environ.get("MEMORY_PROFILE", "1") != "0"
-IN_POD = bool(os.environ.get("KUBERNETES_SERVICE_HOST"))
+IN_POD = bool(os.environ.get("KUBERNETES_SERVICE_HOST") or os.environ.get("TPERF_CONTAINER"))  # or a CI job container
 CACHE = os.environ.get("BENCH_CACHE") or ("/opt/bench/cache" if IN_POD else "/mnt/cache")
 PROC_PYTHONPATH_EXTRA = "/opt/bench/proc-deps"  # torchvision and Pillow, not in the tbv2-venv
 

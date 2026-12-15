@@ -1,0 +1,176 @@
+name: Runner experiment
+# One-GPU experiment: run tperf on a bench runner group as a GitHub Actions job, with this commit's tperf.
+#
+# The runner pod is ARC with a dind sidecar: the runner container sits on the housekeeping CPUs, and only containers
+# started through dind get the pod's exclusive cpuset and the GPU. So every tperf step is a `docker run` of the bench
+# image, with this checkout's src/ mounted over /opt/bench/src (the image's own copy of tperf is ignored: the image is
+# the toolchain, the checkout is the code). A privileged helper container (tperf/host/pod_tune.py serve) drops the
+# page cache before each run, as the tuner sidecar of a bench pod does. Nothing is published.
+#
+# workflow_dispatch only, and no secrets: this repository is public and these are self-hosted runners.
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner_group:
+        description: Bench runner group
+        type: choice
+        options: [aws-g5-bench-4xl, aws-g5-bench-8xl]
+        default: aws-g5-bench-4xl
+      image:
+        description: "Bench image (toolchain; tperf itself comes from this checkout)"
+        default: ghcr.io/huggingface/tperf-bench:tperf-8eb26e99-tf-pinned
+      model:
+        description: "Model for the generation runs (ungated: the job has no Hub token)"
+        default: Qwen/Qwen3-0.6B
+      runs:
+        description: Generation runs
+        default: "3"
+      ncores:
+        description: "Physical cores to pin to (the 4xl cpuset has 6, the 8xl 14)"
+        default: "6"
+      baselines:
+        description: "Also run tperf baselines (GEMM, nvbandwidth, throttle counters)"
+        type: boolean
+        default: true
+      lock_clocks:
+        description: "Lock GPU clocks (1500 MHz SM, 6251 MHz memory) for the job, then reset them"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runner-experiment-${{ inputs.runner_group }}
+  cancel-in-progress: false
+
+jobs:
+  experiment:
+    runs-on:
+      group: ${{ inputs.runner_group }}
+    timeout-minutes: 240
+    env:
+      IMAGE: ${{ inputs.image }}
+      MODEL: ${{ inputs.model }}
+      RUNS: ${{ inputs.runs }}
+      NCORES: ${{ inputs.ncores }}
+      GROUP: ${{ inputs.runner_group }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Runner and node
+        run: |
+          echo "runner container cpuset: $(cat /sys/fs/cgroup/cpuset.cpus.effective)"
+          docker info --format 'dind: ncpu={{.NCPU}} server={{.ServerVersion}} storage={{.Driver}}'
+          df -h "$RUNNER_TEMP" | tail -1 | sed 's/^/work volume: /'
+
+      - name: Pull the bench image (timed)
+        run: |
+          start=$(date +%s)
+          docker pull --quiet "$IMAGE"
+          secs=$(( $(date +%s) - start ))
+          echo "image pull: ${secs} s"
+          echo "| image pull | ${secs} s |" >> "$RUNNER_TEMP/timings.md"
+
+      - name: Shared directories
+        run: |
+          # The bench container runs as the image's user (uid 1000); the runner is uid 1001
+          mkdir -p results "$RUNNER_TEMP/cache"
+          chmod 0777 results "$RUNNER_TEMP/cache"
+          docker volume create tperf-tune >/dev/null
+
+      - name: Start the tuner (page-cache drop)
+        run: |
+          docker run -d --name tperf-tuner --privileged --user 0 \
+            -v "$GITHUB_WORKSPACE/src:/opt/bench/src:ro" -v tperf-tune:/run/tperf-tune \
+            "$IMAGE" python3 /opt/bench/src/tperf/host/pod_tune.py serve
+          for _ in $(seq 30); do docker exec tperf-tuner test -S /run/tperf-tune/tune.sock && break; sleep 1; done
+          docker logs tperf-tuner
+
+      - name: Lock GPU clocks
+        if: inputs.lock_clocks
+        run: |
+          docker run --rm --privileged --user 0 --gpus all "$IMAGE" \
+            bash -c 'nvidia-smi -lgc 1500,1500 && nvidia-smi -lmc 6251,6251'
+
+      - name: Job container's CPUs and GPU
+        run: |
+          docker run --rm "$IMAGE" cat /sys/fs/cgroup/cpuset.cpus.effective | sed 's/^/job container cpuset: /'
+          docker run --rm --gpus all "$IMAGE" nvidia-smi \
+            --query-gpu=name,driver_version,persistence_mode,clocks.sm,clocks.mem,clocks.max.sm,power.limit,clocks_event_reasons.active \
+            --format=csv
+
+      - name: Download the model (timed)
+        run: |
+          start=$(date +%s)
+          docker run --rm -v "$RUNNER_TEMP/cache:/opt/bench/cache" -e HF_HOME=/opt/bench/cache/hf \
+            -e HF_HUB_DISABLE_PROGRESS_BARS=1 "$IMAGE" /opt/bench/tbv2-venv/bin/hf download "$MODEL" >/dev/null
+          secs=$(( $(date +%s) - start ))
+          echo "model download ($MODEL): ${secs} s"
+          echo "| model download ($MODEL) | ${secs} s |" >> "$RUNNER_TEMP/timings.md"
+
+      - name: tperf baselines run
+        if: inputs.baselines
+        run: |
+          start=$(date +%s)
+          docker run --rm --gpus all --shm-size=8g \
+            -v "$GITHUB_WORKSPACE/src:/opt/bench/src:ro" -v "$GITHUB_WORKSPACE:/work" -w /work \
+            -v "$RUNNER_TEMP/cache:/opt/bench/cache" -v tperf-tune:/run/tperf-tune \
+            -e HOST=local -e TPERF_CONTAINER=1 -e PYTHONPATH=/opt/bench/src \
+            "$IMAGE" python3 -m tperf.baselines.run "runner-${GROUP}"
+          echo "| tperf baselines run | $(( $(date +%s) - start )) s |" >> "$RUNNER_TEMP/timings.md"
+
+      - name: tperf generation run
+        run: |
+          start=$(date +%s)
+          docker run --rm --gpus all --shm-size=8g \
+            -v "$GITHUB_WORKSPACE/src:/opt/bench/src:ro" -v "$GITHUB_WORKSPACE:/work" -w /work \
+            -v "$RUNNER_TEMP/cache:/opt/bench/cache" -v tperf-tune:/run/tperf-tune \
+            -e HOST=local -e TPERF_CONTAINER=1 -e PYTHONPATH=/opt/bench/src \
+            -e MODEL -e NCORES \
+            "$IMAGE" python3 -m tperf.generation.run "$RUNS" "runner-${GROUP}"
+          echo "| tperf generation run ($RUNS runs) | $(( $(date +%s) - start )) s |" >> "$RUNNER_TEMP/timings.md"
+
+      - name: Reset GPU clocks
+        if: always() && inputs.lock_clocks
+        run: |
+          docker run --rm --privileged --user 0 --gpus all "$IMAGE" bash -c 'nvidia-smi -rgc && nvidia-smi -rmc'
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Runner experiment on \`$GROUP\`"
+            echo
+            echo "| step | time |"
+            echo "|---|---|"
+            cat "$RUNNER_TEMP/timings.md" 2>/dev/null
+            echo
+            echo "### Tuner"
+            echo '```'
+            docker logs tperf-tuner 2>&1 | tail -20
+            echo '```'
+            for f in results/*/compare.txt; do
+              [ -f "$f" ] || continue
+              echo "### $f"
+              echo '```'
+              cat "$f"
+              echo '```'
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+          docker rm -f tperf-tuner >/dev/null 2>&1 || true
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: runner-experiment-${{ inputs.runner_group }}
+          path: results/
+          if-no-files-found: warn
