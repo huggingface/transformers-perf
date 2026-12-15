@@ -113,8 +113,66 @@
         min-height: 40px;
         margin-top: 8px;
       }
-      #sync-control[hidden] {
+      #sync-control[hidden], #group-control[hidden] {
         display: none;
+      }
+      .layout {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(310px, 33%);
+        gap: 16px;
+      }
+      aside {
+        min-width: 0;
+        border-left: 1px solid var(--line);
+        padding-left: 14px;
+      }
+      aside .tools {
+        justify-content: space-between;
+      }
+      .usage-scroll {
+        max-height: 23rem;
+        overflow: auto;
+        margin-top: 6px;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-variant-numeric: tabular-nums;
+      }
+      th, td {
+        padding: 5px 3px;
+        border-bottom: 1px solid var(--line);
+        text-align: right;
+        vertical-align: top;
+        white-space: nowrap;
+      }
+      th {
+        position: sticky;
+        top: 0;
+        background: var(--bg);
+      }
+      th:first-child, td:first-child {
+        text-align: left;
+        white-space: normal;
+        overflow-wrap: anywhere;
+      }
+      .family {
+        padding: 0;
+        text-align: left;
+        color: var(--accent);
+        border: 0;
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+        overflow-wrap: anywhere;
+      }
+      td a {
+        color: var(--accent);
+      }
+      @media (max-width: 740px) {
+        .layout { grid-template-columns: minmax(0, 1fr); }
+        aside { border: 0; border-top: 1px solid var(--line); padding: 10px 0 0; }
       }
       :focus-visible {
         outline: 2px solid var(--accent);
@@ -127,41 +185,71 @@
       <h2>CUDA kernel timeline</h2>
       <small id="stats"></small>
     </header>
-    <canvas id="overview" aria-label="Full capture. Click to center the detail window."></canvas>
-    <input type="range" id="position" min="0" max="10000" value="0" aria-label="Pan across the capture" />
-    <div class="tools">
-      <label
-        >Window
-        <select id="zoom" aria-label="Window">
-          <option value="all">Full capture</option>
-          <option value="100000">100 ms</option>
-          <option value="10000">10 ms</option>
-          <option value="1000" selected>1 ms</option>
-          <option value="100">100 µs</option>
-        </select></label
-      >
-      <span id="window"></span>
+    <div class="layout">
+      <section aria-label="Timeline events">
+        <canvas id="overview" aria-label="Full capture. Click to center the detail window."></canvas>
+        <input type="range" id="position" min="0" max="10000" value="0" aria-label="Pan across the capture" />
+        <div class="tools">
+          <label
+            >Window
+            <select id="zoom" aria-label="Window">
+              <option value="all">Full capture</option>
+              <option value="100000">100 ms</option>
+              <option value="10000">10 ms</option>
+              <option value="1000" selected>1 ms</option>
+              <option value="100">100 µs</option>
+            </select></label
+          >
+          <span id="window"></span>
+        </div>
+        <canvas
+          id="detail"
+          aria-label="Kernels, CPU calls and GPU transfers on a shared time axis. Search or step through events below."
+        ></canvas>
+        <div class="legend" id="legend"></div>
+        <label id="sync-control" hidden
+          ><input type="checkbox" id="sync-lines" checked /> Mark host sync starts</label
+        >
+        <div class="tools">
+          <label>Find event <input type="search" id="query" placeholder="Name, category or Hub ID" size="22" /></label>
+          <button id="prev" aria-label="Previous matching event">Previous</button
+          ><button id="next" aria-label="Next matching event">Next</button><small id="matches"></small>
+        </div>
+        <output id="selection" aria-live="polite">Select an event to see its start and duration.</output>
+      </section>
+      <aside aria-labelledby="usage-title">
+        <h2 id="usage-title">Kernel usage</h2>
+        <div class="tools">
+          <small>Full capture</small>
+          <label>Sort by
+            <select id="sort">
+              <option value="launches">Most launches</option>
+              <option value="total_us">Total kernel time</option>
+            </select>
+          </label>
+        </div>
+        <small id="provenance"></small>
+        <details id="inventory" hidden>
+          <summary></summary>
+          <ul></ul>
+        </details>
+        <label id="group-control" hidden>Group by
+          <select id="group"><option value="family">Kernel family</option><option value="caller">Hub caller</option></select>
+        </label>
+        <div class="usage-scroll" tabindex="0" aria-label="Kernel usage table">
+          <table>
+            <thead><tr><th id="group-heading">Kernel family</th><th>Launches</th><th title="Summed launch durations across GPU streams">Total time</th></tr></thead>
+            <tbody id="usage"></tbody>
+          </table>
+        </div>
+      </aside>
     </div>
-    <canvas
-      id="detail"
-      aria-label="Kernels, CPU calls and GPU transfers on a shared time axis. Search or step through events below."
-    ></canvas>
-    <div class="legend" id="legend"></div>
-    <label id="sync-control" hidden
-      ><input type="checkbox" id="sync-lines" checked /> Mark host sync starts</label
-    >
-    <div class="tools">
-      <label>Find event <input type="search" id="query" placeholder="Name or category" size="18" /></label>
-      <button id="prev" aria-label="Previous matching event">Previous</button
-      ><button id="next" aria-label="Next matching event">Next</button><small id="matches"></small>
-    </div>
-    <output id="selection" aria-live="polite">Select an event to see its start and duration.</output>
     <script id="data" type="application/json">
       __TRACE_DATA__
     </script>
     <script>
       'use strict';
-      const { names, lanes } = JSON.parse(document.getElementById('data').textContent);
+      const { names, lanes, kernels, provenance } = JSON.parse(document.getElementById('data').textContent);
       const el = (id) => document.getElementById(id);
       const colors = {
         gemm: '#5395e2',
@@ -183,6 +271,7 @@
           lane.events.map(([start, duration, name]) => ({ start, duration, name, lane: index })),
         )
         .sort((a, b) => a.start - b.start);
+      const familyByName = new Map(kernels.flatMap((k) => k.names.map((name) => [name, k])));
       const end = events.reduce((max, e) => Math.max(max, e.start + e.duration), 0);
       const groups = new Set(names.map((n) => n[1]));
       const syncs = events.filter((e) => names[e.name][1] === 'Host sync');
@@ -287,7 +376,7 @@
             ctx.rect(x + 3, y + 3, right - x - 6, row - 10);
             ctx.clip();
             ctx.fillStyle = '#101820';
-            ctx.fillText(names[e.name][0].replace(/^void /, ''), x + 4, y + 16);
+            ctx.fillText(familyByName.get(e.name)?.label ?? names[e.name][0], x + 4, y + 16);
             ctx.restore();
           }
           if (e === selected) {
@@ -321,8 +410,13 @@
           draw();
           return;
         }
+        const family = familyByName.get(e.name);
+        const description = family && family.label !== names[e.name][0] ? family.label + ' · ' : '';
+        const caller = family?.caller ? 'Called by ' + family.caller +
+          (family.revision ? '@' + family.revision : '') + ' (' + names[e.name][4] + ') · ' : '';
+        const inference = family?.hub ? 'Inferred Hub match ' + family.hub + ' · ' : '';
         el('selection').textContent =
-          names[e.name][0] +
+          description + caller + inference + names[e.name][0] +
           ' · ' +
           names[e.name][1] +
           ' · ' +
@@ -372,21 +466,107 @@
       }
       el('prev').onclick = () => step(-1);
       el('next').onclick = () => step(1);
-      el('query').oninput = (e) => {
-        const q = e.target.value.trim().toLowerCase();
-        matchedNames = new Set(
-          names.flatMap(([n, cat], i) => ((n + ' ' + cat).toLowerCase().includes(q) ? [i] : [])),
-        );
+      function filterEvents(indices, active) {
+        matchedNames = new Set(indices);
         matches = events.filter((k) => matchedNames.has(k.name));
-        el('matches').textContent = q ? number.format(matches.length) + ' matches' : '';
+        el('matches').textContent = active ? number.format(matches.length) + ' matches' : '';
         el('prev').disabled = el('next').disabled = !matches.length;
-        if (matches.length && q) select(matches[0], true);
+        if (matches.length && active) select(matches[0], true);
         else {
           selected = null;
-          el('selection').textContent = q ? 'No matching events.' : 'Select an event to inspect it.';
+          el('selection').textContent = active ? 'No matching events.' : 'Select an event to inspect it.';
           draw();
         }
+      }
+      el('query').oninput = (e) => {
+        const q = e.target.value.trim().toLowerCase();
+        const indices = names.flatMap(([symbol, cat], i) => {
+          const family = familyByName.get(i);
+          return [symbol, cat, family?.label, family?.hub, family?.caller, family?.revision].join(' ').toLowerCase().includes(q) ? [i] : [];
+        });
+        filterEvents(indices, Boolean(q));
       };
+      function hubReference(repo, revision) {
+        const label = repo + (revision ? '@' + revision.slice(0, 8) : '');
+        if (window.parent !== window) return label;
+        const link = document.createElement('a');
+        link.textContent = label;
+        link.href = 'https://huggingface.co/kernels/' + repo.split('/').map(encodeURIComponent).join('/')
+          + (revision ? '/tree/' + encodeURIComponent(revision) : '');
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        return link;
+      }
+      const byCaller = new Map();
+      for (const k of kernels) {
+        const label = k.caller ? k.caller + (k.revision ? '@' + k.revision.slice(0, 8) : '') : 'Unattributed';
+        const key = JSON.stringify([k.caller, k.revision]);
+        if (!byCaller.has(key)) byCaller.set(key, { label, launches: 0, total_us: 0, names: [] });
+        const group = byCaller.get(key);
+        group.launches += k.launches;
+        group.total_us += k.total_us;
+        group.names.push(...k.names);
+      }
+      if (provenance) {
+        el('provenance').textContent = 'Host + CUDA capture · ' + number.format(provenance.attributed_launches)
+          + ' of ' + number.format(provenance.launches) + ' launches linked to Hub callers';
+        const loaded = provenance.loaded.filter((k) => k.repo_id);
+        if (loaded.length) {
+          const inventory = el('inventory');
+          inventory.hidden = false;
+          inventory.querySelector('summary').textContent = 'Loaded Hub modules (' + loaded.length + ')';
+          for (const k of loaded) {
+            const item = document.createElement('li');
+            item.append(hubReference(k.repo_id, k.revision));
+            inventory.querySelector('ul').append(item);
+          }
+        } else if (provenance.registry === 'available' || provenance.registry === 'loader not imported') {
+          el('provenance').append(' · No Hub modules with a known repository loaded');
+        }
+        el('group-control').hidden = !provenance.attributed_launches;
+      }
+      function renderUsage() {
+        const metric = el('sort').value;
+        const body = el('usage');
+        body.replaceChildren();
+        const byHub = el('group').value === 'caller';
+        el('group-heading').textContent = byHub ? 'Hub caller' : 'Kernel family';
+        const rows = byHub ? [...byCaller.values()] : [...kernels];
+        for (const k of rows.sort((a, b) => b[metric] - a[metric] || a.label.localeCompare(b.label))) {
+          const row = body.insertRow(), cell = row.insertCell();
+          const button = document.createElement('button');
+          button.className = 'family';
+          button.title = button.textContent = k.label;
+          button.onclick = () => {
+            el('query').value = k.label;
+            filterEvents(k.names, true);
+          };
+          cell.append(button);
+          if (k.caller) {
+            const info = document.createElement('small');
+            info.append('Called by ', hubReference(k.caller, k.revision));
+            info.style.display = 'block';
+            cell.append(info);
+          }
+          if (k.hub && k.hub !== k.caller) {
+            const info = document.createElement('small');
+            info.title = 'Matched by CUDA symbol. Other packages can compile the same implementation.';
+            info.append('Inferred Hub match · ');
+            info.append(hubReference(k.hub));
+            cell.append(info);
+          }
+          row.insertCell().textContent = number.format(k.launches);
+          row.insertCell().textContent = time(k.total_us);
+        }
+        if (!kernels.length) {
+          const empty = body.insertRow().insertCell();
+          empty.colSpan = 3;
+          empty.textContent = 'No kernel launches recorded.';
+        }
+        el('sort').disabled = kernels.length < 2;
+      }
+      el('group').onchange = el('sort').onchange = renderUsage;
+      renderUsage();
       for (const [cat, color] of Object.entries(colors)) {
         if (!groups.has(cat)) continue;
         const label = document.createElement('span'),

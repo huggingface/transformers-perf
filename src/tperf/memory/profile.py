@@ -32,6 +32,7 @@ import platform
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 
@@ -299,13 +300,18 @@ def record(a: argparse.Namespace) -> None:
     weights: dict = {}
     device_summary = None
     try:
-        with torch.no_grad():
+        with torch.no_grad(), ExitStack() as capture_context:
             mark("start")
             _tperf_phase_load(runner, a.model_id, config)
             mark("loaded")
             weights = model_breakdown(runner.model)
             if a.record == NATIVE_LOAD_PASS:  # the load phase is all this pass samples
                 raise _LoadOnly
+            graph_capture = {"status": "not requested"}
+            if a.record == "device" and cuda and config.compile_config is not None:
+                from tperf.memory.kernel_provenance import capture_hub_nodes
+
+                graph_capture = capture_context.enter_context(capture_hub_nodes(torch))
             _tperf_phase_first_generation(runner, config)
             mark("first generation")
             if a.record == "device":
@@ -323,7 +329,7 @@ def record(a: argparse.Namespace) -> None:
                             kwargs["max_new_tokens"] = kwargs["min_new_tokens"] = max_new_tokens
                         runner.model.generate(**kwargs, streamer=BenchmarkStreamer())
 
-                    device_summary = record_device(generate, tokens, a.out, a.num_tokens_to_generate)
+                    device_summary = record_device(generate, tokens, a.out, a.num_tokens_to_generate, graph_capture)
             else:
                 _tperf_phase_generations(runner, config, iterations)
             mark("generations")

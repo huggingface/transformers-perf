@@ -1500,10 +1500,11 @@ def build(profile_dir: Path) -> Path:
             )
         files.append(("python.folded", "py-spy's original folded stacks"))
     if python is not None or profile.get("device"):
-        if (profile_dir / "device_trace.json.gz").is_file():
-            kernel_timeline.write_timeline(
-                profile_dir / "device_trace.json.gz", profile_dir / kernel_timeline.FILENAME
-            )
+        trace = profile_dir / kernel_timeline.DATA_FILENAME
+        if not trace.is_file():
+            trace = profile_dir / "device_trace.json.gz"
+        if trace.is_file():
+            kernel_timeline.write_timeline(trace, profile_dir / kernel_timeline.FILENAME)
         for name in ("device_trace.json.gz", "device_trace_host.json.gz"):
             if (profile_dir / name).exists():
                 files.append((name, "the device pass's profiler trace (ui.perfetto.dev)"))
