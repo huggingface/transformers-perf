@@ -128,6 +128,13 @@ jobs:
           for phase, threads in (("A", default), ("B", 1), ("C", default)):
               print(f"phase {phase}: {threads} torch thread(s)", flush=True)
               run(phase, threads, iters)
+          # Phases E-H: the whole process pinned to ONE core (1 torch thread), cores 1, 2, 5, 6: one level per core,
+          # differing by core, means the slow mode is where the main thread runs
+          for phase, core in (("E1", 1), ("E2", 2), ("E5", 5), ("E6", 6)):
+              os.sched_setaffinity(0, {core})
+              print(f"phase {phase}: pinned to cpu {core}", flush=True)
+              run(phase, 1, iters // 2)
+          os.sched_setaffinity(0, set(range(1, 7)))
           # Phase D: the same decode by hand, each token split into CPU dispatch (forward + argmax return, kernels
           # queued) and the wait for the GPU (.item()); every 8 tokens, on this same thread, a pure-Python loop (CPU
           # speed) and 200 empty CUDA launches (launch path), each timed.
@@ -191,7 +198,7 @@ jobs:
           print("| phase | torch threads | median ms/token | p90 | tokens in slow mode | probe rate (median) |")
           print("|---|---|---|---|---|---|")
           slow_rates, fast_rates, it_rows = [], [], []
-          for ph in ("A", "B", "C"):
+          for ph in dict.fromkeys(r["phase"] for r in dec):
               rs = [r for r in dec if r["phase"] == ph]
               g = []
               for r in rs:
