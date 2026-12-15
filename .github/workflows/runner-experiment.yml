@@ -23,6 +23,9 @@ on:
       model:
         description: "Model for the generation runs (ungated: the job has no Hub token)"
         default: Qwen/Qwen3-0.6B
+      bench_args:
+        description: "tperf.harness.run_benchmarks arguments (empty: tperf generation run's default)"
+        default: ""
       runs:
         description: Generation runs
         default: "3"
@@ -54,6 +57,7 @@ jobs:
       IMAGE: ${{ inputs.image }}
       MODEL: ${{ inputs.model }}
       RUNS: ${{ inputs.runs }}
+      BENCH_ARGS: ${{ inputs.bench_args }}
       NCORES: ${{ inputs.ncores }}
       GROUP: ${{ inputs.runner_group }}
       # git inside the bench container (uid 1000) on the checkout (uid 1001)
@@ -149,7 +153,7 @@ jobs:
             -v "$RUNNER_TEMP/cache:/opt/bench/cache" -v tperf-tune:/run/tperf-tune \
             -e HOST=local -e TPERF_CONTAINER=1 -e PYTHONPATH=/opt/bench/src \
             -e GIT_CONFIG_COUNT -e GIT_CONFIG_KEY_0 -e GIT_CONFIG_VALUE_0 \
-            -e MODEL -e NCORES \
+            -e MODEL -e NCORES ${BENCH_ARGS:+-e BENCH_ARGS} \
             "$IMAGE" python3 -m tperf.generation.run "$RUNS" "runner-${GROUP}" || rc=$?
           echo "| tperf generation run ($RUNS runs) | $(( $(date +%s) - start )) s |" >> "$RUNNER_TEMP/timings.md"
           # generation run exits 1 both when a run fails and when the runs disagree (UNSTABLE): the second is the
