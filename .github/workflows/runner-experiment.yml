@@ -1,4 +1,6 @@
 name: Runner experiment
+# diag/cpu-speed branch only, never merged: is the bimodal per-token time of an uncompiled small-model decode the
+# host CPU's speed (a probe outside the benchmark cores slows down with it) or our own threads (1 torch thread fixes it)?
 # One-GPU experiment: run tperf on a bench runner group as a GitHub Actions job, with this commit's tperf.
 #
 # The runner pod is ARC with a dind sidecar: the runner container sits on the housekeeping CPUs, and only containers
@@ -41,160 +43,167 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: runner-experiment-${{ inputs.runner_group }}
-  cancel-in-progress: false
-
 jobs:
-  experiment:
+  cpu-speed:
     runs-on:
       group: ${{ inputs.runner_group }}
-    timeout-minutes: 240
+    timeout-minutes: 90
     env:
       IMAGE: ${{ inputs.image }}
       MODEL: ${{ inputs.model }}
-      RUNS: ${{ inputs.runs }}
-      NCORES: ${{ inputs.ncores }}
       GROUP: ${{ inputs.runner_group }}
-      # git inside the bench container (uid 1000) on the checkout (uid 1001)
-      GIT_CONFIG_COUNT: "1"
-      GIT_CONFIG_KEY_0: safe.directory
-      GIT_CONFIG_VALUE_0: "*"
+      DIAG: /home/runner/_work/_temp/diag  # RUNNER_TEMP; the runner context is not available here
     defaults:
       run:
         shell: bash
     steps:
-      - name: Check out
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0  # the harness version is the last commit that changed src/tperf/harness
+      - name: Pull the bench image
+        run: docker pull --quiet "$IMAGE"
 
-      - name: Runner and node
+      - name: Write the probe, the decode loop and the analysis
         run: |
-          echo "runner container cpuset: $(cat /sys/fs/cgroup/cpuset.cpus.effective)"
-          docker info --format 'dind: ncpu={{.NCPU}} server={{.ServerVersion}} storage={{.Driver}}'
-          df -h "$RUNNER_TEMP" | tail -1 | sed 's/^/work volume: /'
+          mkdir -p "$DIAG/cache" && chmod -R 0777 "$DIAG"
+          cat > "$DIAG/probe.py" <<'EOF'
+          # CPU speed outside the benchmark cores: fixed Python work per 100 ms window, on one core of the runner
+          # container (not dind's cpuset), with wall-clock timestamps; plus /proc/cpuinfo MHz once a second
+          import json, os, sys, time
+          core = int(sys.argv[2])
+          os.sched_setaffinity(0, {core})
+          out, last = open(sys.argv[1], "w"), 0.0
+          def mhz():
+              vals, cpu = {}, None
+              for line in open("/proc/cpuinfo"):
+                  if line.startswith("processor"):
+                      cpu = int(line.split(":")[1])
+                  elif line.startswith("cpu MHz"):
+                      vals[cpu] = float(line.split(":")[1])
+              return vals
+          while True:
+              t0, n = time.perf_counter(), 0
+              while time.perf_counter() - t0 < 0.1:
+                  for _ in range(2000):
+                      pass
+                  n += 1
+              rec = {"t": time.time(), "rate": n / (time.perf_counter() - t0)}
+              if rec["t"] - last >= 1:
+                  rec["mhz"], last = mhz(), rec["t"]
+              out.write(json.dumps(rec) + "\n")
+              out.flush()
+          EOF
+          cat > "$DIAG/decode.py" <<'EOF'
+          # The unstable scenario, by hand: uncompiled flash-attention-2 greedy decode of 128 tokens after a 128-token
+          # prompt, batch 1, pinned to the benchmark cores like tperf (1-6); every token's wall-clock time.
+          # Phases A (torch's default threads), B (1 thread), C (default again): ABA separates drift from threads.
+          import json, os, sys, time, torch
+          from transformers import AutoModelForCausalLM, AutoTokenizer
+          os.sched_setaffinity(0, set(range(1, 7)))
+          model_id, iters = os.environ["MODEL"], int(os.environ.get("ITERS", "20"))
+          tok = AutoTokenizer.from_pretrained(model_id)
+          model = AutoModelForCausalLM.from_pretrained(
+              model_id, dtype=torch.bfloat16, attn_implementation="flash_attention_2").cuda().eval()
+          ids = torch.full((1, 128), tok.encode("hello")[0], device="cuda")
+          class Clock:
+              def __init__(self):
+                  self.t = []
+              def put(self, value):
+                  value.cpu()
+                  self.t.append(time.time())
+              def end(self):
+                  pass
+          out, default = open(sys.argv[1], "w"), torch.get_num_threads()
+          def run(phase, threads, n):
+              torch.set_num_threads(threads)
+              for i in range(n):
+                  c = Clock()
+                  with torch.inference_mode():
+                      model.generate(ids, max_new_tokens=128, min_new_tokens=128, do_sample=False, streamer=c)
+                  if phase != "warmup":
+                      out.write(json.dumps({"phase": phase, "iter": i, "threads": threads, "t": c.t}) + "\n")
+                      out.flush()
+          run("warmup", default, 5)
+          for phase, threads in (("A", default), ("B", 1), ("C", default)):
+              print(f"phase {phase}: {threads} torch thread(s)", flush=True)
+              run(phase, threads, iters)
+          EOF
+          cat > "$DIAG/analyze.py" <<'EOF'
+          import bisect, json, statistics as st, sys
+          diag = sys.argv[1]
+          dec = [json.loads(l) for l in open(f"{diag}/decode.jsonl")]
+          probe = [json.loads(l) for l in open(f"{diag}/probe.jsonl")]
+          pt = [p["t"] for p in probe]
+          def probe_rate(a, b):
+              lo, hi = bisect.bisect_left(pt, a), bisect.bisect_right(pt, b)
+              return st.mean(p["rate"] for p in probe[lo:hi]) if hi > lo else None
+          gaps = [(b - a) * 1000 for r in dec for a, b in zip(r["t"][1:], r["t"][2:])]
+          fast = sorted(gaps)[len(gaps) // 10]
+          thr = fast * 1.025
+          print(f"## CPU speed vs per-token time on `{sys.argv[2]}`\n")
+          print(f"fast mode ~{fast:.2f} ms/token (p10); a token is slow above {thr:.2f} ms\n")
+          print("| phase | torch threads | median ms/token | p90 | tokens in slow mode | probe rate (median) |")
+          print("|---|---|---|---|---|---|")
+          slow_rates, fast_rates, it_rows = [], [], []
+          for ph in ("A", "B", "C"):
+              rs = [r for r in dec if r["phase"] == ph]
+              g = []
+              for r in rs:
+                  ts = r["t"][1:]
+                  itg = [(b - a) * 1000 for a, b in zip(ts, ts[1:])]
+                  g += itg
+                  for (a, b), x in zip(zip(ts, ts[1:]), itg):
+                      pr = probe_rate(a - 0.05, b + 0.05)
+                      if pr:
+                          (slow_rates if x > thr else fast_rates).append(pr)
+                  pr = probe_rate(ts[0], ts[-1])
+                  if pr:
+                      it_rows.append((st.mean(itg), pr))
+              q = sorted(g)
+              prs = [probe_rate(r["t"][1], r["t"][-1]) for r in rs]
+              prs = [x for x in prs if x]
+              print(f"| {ph} | {rs[0]['threads']} | {st.median(g):.2f} | {q[int(.9 * (len(q) - 1))]:.2f} | "
+                    f"{sum(x > thr for x in g) / len(g):.0%} | {st.median(prs):.0f} |")
+          print()
+          if slow_rates and fast_rates:
+              s, f = st.mean(slow_rates), st.mean(fast_rates)
+              print(f"probe rate while tokens are slow: {s:.0f}/s, fast: {f:.0f}/s ({(s / f - 1) * 100:+.1f}%)")
+          if len(it_rows) > 3:
+              xs, ys = [a for a, _ in it_rows], [b for _, b in it_rows]
+              mx, my = st.mean(xs), st.mean(ys)
+              cov = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+              r = cov / (sum((x - mx) ** 2 for x in xs) * sum((y - my) ** 2 for y in ys)) ** 0.5
+              print(f"per-iteration correlation (mean ms/token vs probe rate): r = {r:+.2f}")
+          rates = sorted(p["rate"] for p in probe)
+          print(f"probe rate over the job: p5 {rates[len(rates) // 20]:.0f}, median {st.median(rates):.0f}, "
+                f"p95 {rates[19 * len(rates) // 20]:.0f}")
+          m = {}
+          for p in probe:
+              for c, v in p.get("mhz", {}).items():
+                  m.setdefault(c, []).append(v)
+          print("/proc/cpuinfo MHz, cpus 1-7: " + ", ".join(
+              f"{c}: {min(v):.0f}-{max(v):.0f}" for c, v in sorted(m.items(), key=lambda kv: int(kv[0])) if 1 <= int(c) <= 7))
+          EOF
+          command -v python3 && python3 --version
 
-      - name: Pull the bench image (timed)
+      - name: Download the model
         run: |
-          start=$(date +%s)
-          docker pull --quiet "$IMAGE"
-          secs=$(( $(date +%s) - start ))
-          echo "image pull: ${secs} s"
-          echo "| image pull | ${secs} s |" >> "$RUNNER_TEMP/timings.md"
-
-      - name: Harness version
-        run: |
-          # As push_package records it; the container reads VERSION instead of git (the checkout is uid 1001's)
-          v=$(git log -1 --format=%h -- src/tperf/harness)
-          git diff --quiet HEAD -- src/tperf/harness || v="$v-dirty"
-          echo "$v" > src/tperf/harness/VERSION
-          echo "harness $v"
-
-      - name: Shared directories
-        run: |
-          # The bench container runs as the image's user (uid 1000); the runner is uid 1001
-          mkdir -p results "$RUNNER_TEMP/cache"
-          chmod 0777 results "$RUNNER_TEMP/cache"
-          docker volume create tperf-tune >/dev/null
-
-      - name: Start the tuner (page-cache drop)
-        run: |
-          docker run -d --name tperf-tuner --privileged --user 0 \
-            -v "$GITHUB_WORKSPACE/src:/opt/bench/src:ro" -v tperf-tune:/run/tperf-tune \
-            "$IMAGE" python3 /opt/bench/src/tperf/host/pod_tune.py serve
-          for _ in $(seq 30); do docker exec tperf-tuner test -S /run/tperf-tune/tune.sock && break; sleep 1; done
-          docker logs tperf-tuner
-
-      - name: Lock GPU clocks
-        if: inputs.lock_clocks
-        run: |
-          docker run --rm --privileged --user 0 --gpus all "$IMAGE" \
-            bash -c 'nvidia-smi -lgc 1500,1500 && nvidia-smi -lmc 6251,6251'
-
-      - name: Job container's CPUs and GPU
-        run: |
-          docker run --rm "$IMAGE" cat /sys/fs/cgroup/cpuset.cpus.effective | sed 's/^/job container cpuset: /'
-          docker run --rm --gpus all "$IMAGE" nvidia-smi \
-            --query-gpu=name,driver_version,persistence_mode,clocks.sm,clocks.mem,clocks.max.sm,power.limit,clocks_event_reasons.active \
-            --format=csv
-
-      - name: Download the model (timed)
-        run: |
-          start=$(date +%s)
-          docker run --rm -v "$RUNNER_TEMP/cache:/opt/bench/cache" -e HF_HOME=/opt/bench/cache/hf \
+          docker run --rm -v "$DIAG/cache:/opt/bench/cache" -e HF_HOME=/opt/bench/cache/hf \
             -e HF_HUB_DISABLE_PROGRESS_BARS=1 "$IMAGE" /opt/bench/tbv2-venv/bin/hf download "$MODEL" >/dev/null
-          secs=$(( $(date +%s) - start ))
-          echo "model download ($MODEL): ${secs} s"
-          echo "| model download ($MODEL) | ${secs} s |" >> "$RUNNER_TEMP/timings.md"
 
-      - name: tperf baselines run
-        if: inputs.baselines
+      - name: Decode with the CPU probe running
         run: |
-          start=$(date +%s)
-          docker run --rm --gpus all --shm-size=8g \
-            -v "$GITHUB_WORKSPACE/src:/opt/bench/src:ro" -v "$GITHUB_WORKSPACE:/work" -w /work \
-            -v "$RUNNER_TEMP/cache:/opt/bench/cache" -v tperf-tune:/run/tperf-tune \
-            -e HOST=local -e TPERF_CONTAINER=1 -e PYTHONPATH=/opt/bench/src \
-            -e GIT_CONFIG_COUNT -e GIT_CONFIG_KEY_0 -e GIT_CONFIG_VALUE_0 \
-            "$IMAGE" python3 -m tperf.baselines.run "runner-${GROUP}"
-          echo "| tperf baselines run | $(( $(date +%s) - start )) s |" >> "$RUNNER_TEMP/timings.md"
+          python3 "$DIAG/probe.py" "$DIAG/probe.jsonl" 7 &
+          probe=$!
+          docker run --rm --gpus all --shm-size=8g -v "$DIAG:/diag" -v "$DIAG/cache:/opt/bench/cache" \
+            -e HF_HOME=/opt/bench/cache/hf -e HF_HUB_OFFLINE=1 -e MODEL \
+            "$IMAGE" /opt/bench/tbv2-venv/bin/python /diag/decode.py /diag/decode.jsonl
+          kill "$probe"
 
-      - name: tperf generation run
-        run: |
-          start=$(date +%s)
-          docker run --rm --gpus all --shm-size=8g \
-            -v "$GITHUB_WORKSPACE/src:/opt/bench/src:ro" -v "$GITHUB_WORKSPACE:/work" -w /work \
-            -v "$RUNNER_TEMP/cache:/opt/bench/cache" -v tperf-tune:/run/tperf-tune \
-            -e HOST=local -e TPERF_CONTAINER=1 -e PYTHONPATH=/opt/bench/src \
-            -e GIT_CONFIG_COUNT -e GIT_CONFIG_KEY_0 -e GIT_CONFIG_VALUE_0 \
-            -e MODEL -e NCORES \
-            "$IMAGE" python3 -m tperf.generation.run "$RUNS" "runner-${GROUP}" || rc=$?
-          echo "| tperf generation run ($RUNS runs) | $(( $(date +%s) - start )) s |" >> "$RUNNER_TEMP/timings.md"
-          # generation run exits 1 both when a run fails and when the runs disagree (UNSTABLE): the second is the
-          # experiment's data, not a broken job
-          if [ "${rc:-0}" -ne 0 ]; then
-            if grep -qs '^UNSTABLE' results/*-runner-*/compare.txt; then
-              echo "::warning title=UNSTABLE::$(grep -h '^UNSTABLE' results/*-runner-*/compare.txt)"
-            else
-              exit "$rc"
-            fi
-          fi
-
-      - name: Reset GPU clocks
-        if: always() && inputs.lock_clocks
-        run: |
-          docker run --rm --privileged --user 0 --gpus all "$IMAGE" bash -c 'nvidia-smi -rgc && nvidia-smi -rmc'
-
-      - name: Summary
+      - name: Analyze
         if: always()
-        run: |
-          {
-            echo "## Runner experiment on \`$GROUP\`"
-            echo
-            echo "| step | time |"
-            echo "|---|---|"
-            cat "$RUNNER_TEMP/timings.md" 2>/dev/null
-            echo
-            echo "### Tuner"
-            echo '```'
-            docker logs tperf-tuner 2>&1 | tail -20
-            echo '```'
-            for f in results/*/compare.txt; do
-              [ -f "$f" ] || continue
-              echo "### $f"
-              echo '```'
-              cat "$f"
-              echo '```'
-            done
-          } >> "$GITHUB_STEP_SUMMARY"
-          docker rm -f tperf-tuner >/dev/null 2>&1 || true
+        run: python3 "$DIAG/analyze.py" "$DIAG" "$GROUP" | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload results
+      - name: Upload
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: runner-experiment-${{ inputs.runner_group }}
-          path: results/
-          if-no-files-found: warn
+          name: cpu-speed-${{ inputs.runner_group }}
+          path: ${{ runner.temp }}/diag/*.jsonl
