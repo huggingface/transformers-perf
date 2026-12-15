@@ -56,6 +56,10 @@ jobs:
       RUNS: ${{ inputs.runs }}
       NCORES: ${{ inputs.ncores }}
       GROUP: ${{ inputs.runner_group }}
+      # git inside the bench container (uid 1000) on the checkout (uid 1001)
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: safe.directory
+      GIT_CONFIG_VALUE_0: "*"
     defaults:
       run:
         shell: bash
@@ -64,6 +68,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0  # the harness version is the last commit that changed src/tperf/harness
 
       - name: Runner and node
         run: |
@@ -78,6 +83,14 @@ jobs:
           secs=$(( $(date +%s) - start ))
           echo "image pull: ${secs} s"
           echo "| image pull | ${secs} s |" >> "$RUNNER_TEMP/timings.md"
+
+      - name: Harness version
+        run: |
+          # As push_package records it; the container reads VERSION instead of git (the checkout is uid 1001's)
+          v=$(git log -1 --format=%h -- src/tperf/harness)
+          git diff --quiet HEAD -- src/tperf/harness || v="$v-dirty"
+          echo "$v" > src/tperf/harness/VERSION
+          echo "harness $v"
 
       - name: Shared directories
         run: |
@@ -124,6 +137,7 @@ jobs:
             -v "$GITHUB_WORKSPACE/src:/opt/bench/src:ro" -v "$GITHUB_WORKSPACE:/work" -w /work \
             -v "$RUNNER_TEMP/cache:/opt/bench/cache" -v tperf-tune:/run/tperf-tune \
             -e HOST=local -e TPERF_CONTAINER=1 -e PYTHONPATH=/opt/bench/src \
+            -e GIT_CONFIG_COUNT -e GIT_CONFIG_KEY_0 -e GIT_CONFIG_VALUE_0 \
             "$IMAGE" python3 -m tperf.baselines.run "runner-${GROUP}"
           echo "| tperf baselines run | $(( $(date +%s) - start )) s |" >> "$RUNNER_TEMP/timings.md"
 
@@ -134,9 +148,19 @@ jobs:
             -v "$GITHUB_WORKSPACE/src:/opt/bench/src:ro" -v "$GITHUB_WORKSPACE:/work" -w /work \
             -v "$RUNNER_TEMP/cache:/opt/bench/cache" -v tperf-tune:/run/tperf-tune \
             -e HOST=local -e TPERF_CONTAINER=1 -e PYTHONPATH=/opt/bench/src \
+            -e GIT_CONFIG_COUNT -e GIT_CONFIG_KEY_0 -e GIT_CONFIG_VALUE_0 \
             -e MODEL -e NCORES \
-            "$IMAGE" python3 -m tperf.generation.run "$RUNS" "runner-${GROUP}"
+            "$IMAGE" python3 -m tperf.generation.run "$RUNS" "runner-${GROUP}" || rc=$?
           echo "| tperf generation run ($RUNS runs) | $(( $(date +%s) - start )) s |" >> "$RUNNER_TEMP/timings.md"
+          # generation run exits 1 both when a run fails and when the runs disagree (UNSTABLE): the second is the
+          # experiment's data, not a broken job
+          if [ "${rc:-0}" -ne 0 ]; then
+            if grep -qs '^UNSTABLE' results/*-runner-*/compare.txt; then
+              echo "::warning title=UNSTABLE::$(grep -h '^UNSTABLE' results/*-runner-*/compare.txt)"
+            else
+              exit "$rc"
+            fi
+          fi
 
       - name: Reset GPU clocks
         if: always() && inputs.lock_clocks
