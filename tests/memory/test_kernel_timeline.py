@@ -13,6 +13,7 @@ def test_overlapping_streams_keep_timestamps_durations_and_names(tmp_path):
     ]
     assert timeline_data(kernels) == {
         "names": [[name, "gemm"]],
+        "kernels": [{"label": name, "hub": None, "names": [0], "launches": 2, "total_us": 7.25}],
         "lanes": [
             {"kind": "kernel", "name": "GPU 0 · stream 7", "events": [[0, 4, 0]]},
             {"kind": "kernel", "name": "GPU 1 · stream 2", "events": [[1.5, 3.25, 0]]},
@@ -23,6 +24,38 @@ def test_overlapping_streams_keep_timestamps_durations_and_names(tmp_path):
         json.dump({"traceEvents": kernels}, stream)
     write_timeline(trace, out)
     assert name not in out.read_text() and r"gemm\u003c/script>" in out.read_text()
+
+
+def test_usage_infers_hub_implementations_and_keeps_native_kernels_separate():
+    symbols = [
+        "void flash::flash_fwd_splitkv_kernel<Flash_fwd_kernel_traits<64>, true>()",
+        "void flash::flash_fwd_kernel<Flash_fwd_kernel_traits<128>, false>()",
+        "void pytorch_flash::flash_fwd_kernel<Flash_fwd_kernel_traits<64>, true>()",
+        "fmha_cutlassF_bf16(PyTorchMemEffAttention::AttentionKernel<bf16>)",
+        "triton_poi_fused_flash_attention_5",
+        "void vllm::act_and_mul_kernel<float, silu_kernel>(float*)",
+        "void selective_scan_fwd_kernel<Selective_Scan_fwd_kernel_traits<128>>()",
+    ]
+    events = [
+        {"ph": "X", "cat": "kernel", "ts": i, "dur": i + 2, "name": symbol, "tid": i % 2}
+        for i, symbol in enumerate(symbols)
+    ]
+    events.append({"ph": "X", "cat": "cuda_runtime", "ts": 0, "dur": 400, "name": "cudaDeviceSynchronize"})
+    data = timeline_data(events)
+    groups = {g["label"]: g for g in data["kernels"]}
+    flash = groups["FlashAttention 2 forward"]
+    assert (flash["launches"], flash["total_us"], flash["hub"]) == (2, 5, "kernels-community/flash-attn2")
+    assert {data["names"][idx][0] for idx in flash["names"]} == set(symbols[:2])
+    assert groups["vLLM gated activation"]["hub"] == "kernels-community/activation"
+    assert groups["Mamba selective scan"]["hub"] == "kernels-community/mamba-ssm"
+    for label in (
+        "PyTorch FlashAttention forward",
+        "PyTorch memory-efficient attention",
+        "Triton fused · flash attention",
+    ):
+        assert groups[label]["hub"] is None
+    assert sum(g["launches"] for g in groups.values()) == len(symbols)
+    assert timeline_data(events[-1:])["kernels"] == []
 
 
 def test_host_sync_and_copy_lanes_use_capture_clock():
