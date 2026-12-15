@@ -82,17 +82,66 @@ jobs:
                   elif line.startswith("cpu MHz"):
                       vals[cpu] = float(line.split(":")[1])
               return vals
+          def cpustat():
+              d = {}
+              for line in open("/proc/stat"):
+                  if line.startswith("cpu") and line[3].isdigit():
+                      f = line.split()
+                      v = list(map(int, f[1:]))
+                      d[int(f[0][3:])] = sum(v) - v[3] - v[4]
+              return d
+          sib = {}
+          for c in range(os.cpu_count()):
+              try:
+                  sib[c] = open(f"/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list").read().strip()
+              except OSError:
+                  pass
+          json.dump(sib, open(sys.argv[1].replace("probe.jsonl", "siblings.json"), "w"))
+          prev = cpustat()
           while True:
               t0, n = time.perf_counter(), 0
               while time.perf_counter() - t0 < 0.1:
                   for _ in range(2000):
                       pass
                   n += 1
-              rec = {"t": time.time(), "rate": n / (time.perf_counter() - t0)}
+              now = cpustat()
+              rec = {"t": time.time(), "rate": n / (time.perf_counter() - t0),
+                     "busy": {c: now[c] - prev[c] for c in now if now[c] != prev[c]}}
+              prev = now
               if rec["t"] - last >= 1:
                   rec["mhz"], last = mhz(), rec["t"]
               out.write(json.dumps(rec) + "\n")
               out.flush()
+          EOF
+          cat > "$DIAG/who.py" <<'EOF'
+          # Which tasks run where (dind's pid namespace, privileged --pid=host): every 2 s, each task's CPU time in
+          # the interval and the processor it last ran on
+          import json, os, sys, time
+          hz = os.sysconf("SC_CLK_TCK")
+          def tasks():
+              d = {}
+              for pid in os.listdir("/proc"):
+                  if not pid.isdigit():
+                      continue
+                  try:
+                      for tid in os.listdir(f"/proc/{pid}/task"):
+                          s = open(f"/proc/{pid}/task/{tid}/stat").read()
+                          comm = s[s.index("(") + 1:s.rindex(")")]
+                          f = s[s.rindex(")") + 2:].split()
+                          d[int(tid)] = (comm, int(f[11]) + int(f[12]), int(f[36]))
+                  except (OSError, ValueError, IndexError):
+                      pass
+              return d
+          out, prev = open(sys.argv[1], "w"), tasks()
+          while True:
+              time.sleep(2)
+              now = tasks()
+              rows = [(now[k][1] - prev[k][1], now[k][0], now[k][2], k) for k in now if k in prev and now[k][1] > prev[k][1]]
+              rows.sort(reverse=True)
+              out.write(json.dumps({"t": time.time(), "top": [
+                  {"cpu_s": d / hz, "comm": c, "psr": p, "tid": k} for d, c, p, k in rows[:15]]}) + "\n")
+              out.flush()
+              prev = now
           EOF
           cat > "$DIAG/decode.py" <<'EOF'
           # The unstable scenario, by hand: uncompiled flash-attention-2 greedy decode of 128 tokens after a 128-token
@@ -225,8 +274,9 @@ jobs:
               xs, ys = [a for a, _ in it_rows], [b for _, b in it_rows]
               mx, my = st.mean(xs), st.mean(ys)
               cov = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
-              r = cov / (sum((x - mx) ** 2 for x in xs) * sum((y - my) ** 2 for y in ys)) ** 0.5
-              print(f"per-iteration correlation (mean ms/token vs probe rate): r = {r:+.2f}")
+              den = (sum((x - mx) ** 2 for x in xs) * sum((y - my) ** 2 for y in ys)) ** 0.5
+              if den:
+                  print(f"per-iteration correlation (mean ms/token vs probe rate): r = {cov / den:+.2f}")
           import os
           split = f"{diag}/decode-split.jsonl"
           if os.path.exists(split):
@@ -247,6 +297,45 @@ jobs:
                         f"{st.median(r['py_ms'] for r in pr) if pr else float('nan'):.3f} | "
                         f"{st.median(r['launch_ms'] for r in pr) if pr else float('nan'):.3f} |")
               print()
+          if os.path.exists(f"{diag}/siblings.json"):
+              sibs = json.load(open(f"{diag}/siblings.json"))
+              def expand(s):
+                  out = set()
+                  for part in s.split(","):
+                      a, _, b = part.partition("-")
+                      out |= set(range(int(a), int(b or a) + 1))
+                  return out
+              twin = {int(c): sorted(expand(s) - {int(c)}) for c, s in sibs.items()}
+              def busy_of(cpus, a, b):
+                  lo, hi = bisect.bisect_left(pt, a), bisect.bisect_right(pt, b)
+                  ws = probe[lo:hi]
+                  return sum(w.get("busy", {}).get(str(c), 0) for w in ws for c in cpus) / max(len(ws), 1)
+              print("\n### Hyperthread twin of the pinned core (busy jiffies per 100 ms window, 10 = fully busy)\n")
+              print("| phase | core | twin | tokens slow | twin busy, slow tokens | twin busy, fast tokens |")
+              print("|---|---|---|---|---|---|")
+              for ph in [p for p in dict.fromkeys(r["phase"] for r in dec) if p.startswith("E")]:
+                  core = int(ph[1:])
+                  tw = twin.get(core, [])
+                  sb, fb = [], []
+                  for r in dec:
+                      if r["phase"] != ph:
+                          continue
+                      ts = r["t"][1:]
+                      for a, b in zip(ts, ts[1:]):
+                          (sb if (b - a) * 1000 > thr else fb).append(busy_of(tw, a - 0.05, b + 0.05))
+                  n = len(sb) + len(fb)
+                  print(f"| {ph} | {core} | {tw} | {len(sb) / n:.0%} | "
+                        f"{st.mean(sb) if sb else float('nan'):.2f} | {st.mean(fb) if fb else float('nan'):.2f} |")
+              allt = sorted({c for v in twin.values() for c in v if c not in range(0, 7)})
+          if os.path.exists(f"{diag}/who.jsonl"):
+              tot = {}
+              for l in open(f"{diag}/who.jsonl"):
+                  for r in json.loads(l)["top"]:
+                      key = (r["comm"], r["psr"])
+                      tot[key] = tot.get(key, 0) + r["cpu_s"]
+              print("\n### Busiest tasks by (name, cpu last seen on), whole job\n")
+              for (c, p), s in sorted(tot.items(), key=lambda kv: -kv[1])[:20]:
+                  print(f"- {c} on cpu {p}: {s:.1f} s")
           rates = sorted(p["rate"] for p in probe)
           print(f"probe rate over the job: p5 {rates[len(rates) // 20]:.0f}, median {st.median(rates):.0f}, "
                 f"p95 {rates[19 * len(rates) // 20]:.0f}")
@@ -268,10 +357,13 @@ jobs:
         run: |
           python3 "$DIAG/probe.py" "$DIAG/probe.jsonl" &
           probe=$!
+          docker run -d --name who --privileged --pid=host --user 0 -v "$DIAG:/diag" "$IMAGE" \
+            python3 /diag/who.py /diag/who.jsonl
           docker run --rm --gpus all --shm-size=8g -v "$DIAG:/diag" -v "$DIAG/cache:/opt/bench/cache" \
             -e HF_HOME=/opt/bench/cache/hf -e HF_HUB_OFFLINE=1 -e MODEL \
             "$IMAGE" /opt/bench/tbv2-venv/bin/python /diag/decode.py /diag/decode.jsonl
           kill "$probe" || true
+          docker rm -f who >/dev/null || true
 
       - name: Analyze
         if: always()
