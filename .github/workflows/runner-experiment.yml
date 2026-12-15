@@ -150,8 +150,17 @@ jobs:
             -e HOST=local -e TPERF_CONTAINER=1 -e PYTHONPATH=/opt/bench/src \
             -e GIT_CONFIG_COUNT -e GIT_CONFIG_KEY_0 -e GIT_CONFIG_VALUE_0 \
             -e MODEL -e NCORES \
-            "$IMAGE" python3 -m tperf.generation.run "$RUNS" "runner-${GROUP}"
+            "$IMAGE" python3 -m tperf.generation.run "$RUNS" "runner-${GROUP}" || rc=$?
           echo "| tperf generation run ($RUNS runs) | $(( $(date +%s) - start )) s |" >> "$RUNNER_TEMP/timings.md"
+          # generation run exits 1 both when a run fails and when the runs disagree (UNSTABLE): the second is the
+          # experiment's data, not a broken job
+          if [ "${rc:-0}" -ne 0 ]; then
+            if grep -qs '^UNSTABLE' results/*-runner-*/compare.txt; then
+              echo "::warning title=UNSTABLE::$(grep -h '^UNSTABLE' results/*-runner-*/compare.txt)"
+            else
+              exit "$rc"
+            fi
+          fi
 
       - name: Reset GPU clocks
         if: always() && inputs.lock_clocks
