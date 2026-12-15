@@ -42,6 +42,12 @@ run under [py-spy](https://github.com/benfred/py-spy), sampled from outside the 
 generation and later generations by area of code (generation loop, model code, cache, torch, compile) and by line,
 with milliseconds per generated token: where host-side overhead comes from, which latency numbers alone cannot show.
 
+The CUDA timeline groups launches by kernel family or observed Kernel Hub caller. The device profile records loaded
+Hub repositories and revisions in `device.kernel_provenance`. The host + CUDA trace records the caller, revision and
+attribution evidence on individual launches. Eager launches use the CPU operator or Python frame that submitted them.
+CUDA graph replays use node IDs recorded during annotated captures on supported builds. The dashboard reads these
+lanes and caller tags from `kernel-activity.json.gz`. Older device-only traces support symbol-based inference.
+
 **Serving.** `tperf serve run` starts a real `transformers serve` on one GPU and plays multi-turn conversations
 against its OpenAI API with streaming, as a chat client does: each turn resends the whole history, so the prompt, and
 time to first token, grow turn after turn. Per turn it reports TTFT, decode speed, inter-token latency, stalls between

@@ -1,12 +1,14 @@
 """Portable, interactive CUDA stream timeline from a torch.profiler Chrome trace."""
 
+import gzip
 import json
 import re
 from pathlib import Path
 
-from tperf.memory.device import kernel_category, read_trace
+from tperf.memory.device import kernel_category, read_capture
 
 FILENAME = "kernel-timeline.html"
+DATA_FILENAME = "kernel-activity.json.gz"
 
 
 # Stream waits enqueue a dependency on the GPU. Only these calls explicitly synchronize the host.
@@ -74,9 +76,13 @@ def kernel_usage(names, lanes):
         for _, duration, index in events:
             if index not in by_name:
                 label, hub = kernel_identity(names[index][0])
-                group = groups.setdefault(
-                    (label, hub), {"label": label, "hub": hub, "names": [], "launches": 0, "total_us": 0}
-                )
+                caller = names[index][2:4]
+                key = (label, hub, *caller)
+                if key not in groups:
+                    groups[key] = {"label": label, "hub": hub, "names": [], "launches": 0, "total_us": 0}
+                    if caller:
+                        groups[key].update(caller=caller[0], revision=caller[1])
+                group = groups[key]
                 group["names"].append(index)
                 by_name[index] = group
             group = by_name[index]
@@ -109,14 +115,20 @@ def timeline_data(events: list[dict]) -> dict:
     names: dict[tuple, int] = {}
     lanes: dict[tuple, list] = {}
     origin = None
-    for event in sorted((e for e in events if e.get("ph") == "X" and e.get("dur", 0) > 0), key=lambda e: e["ts"]):
+    categories = {"kernel", "gpu_memcpy", "cuda_runtime", "cuda_driver"}
+    timed = (e for e in events if e.get("cat") in categories and e.get("ph") == "X" and e.get("dur", 0) > 0)
+    for event in sorted(timed, key=lambda e: e["ts"]):
         entry = event_lane(event)
         if entry is None:
             continue
         lane, category = entry
         if origin is None:
             origin = event["ts"]
-        name = names.setdefault((event["name"], category), len(names))
+        key = (event["name"], category)
+        args = event.get("args") or {}
+        if lane[0] == "kernel" and args.get("Hub caller"):
+            key += (args["Hub caller"], args.get("Hub revision"), args.get("Hub evidence"))
+        name = names.setdefault(key, len(names))
         lanes.setdefault(lane, []).append([round(event["ts"] - origin, 3), event["dur"], name])
     symbols = [list(key) for key in names]
     return {
@@ -131,8 +143,22 @@ def timeline_data(events: list[dict]) -> dict:
     }
 
 
+def write_activity(capture: dict, directory: Path) -> None:
+    """The dashboard needs the timeline lanes and callers, a small fraction of the full host trace."""
+    data = timeline_data(capture["traceEvents"])
+    data["provenance"] = capture["kernelProvenance"]
+    with gzip.open(directory / DATA_FILENAME, "wt", compresslevel=6) as out:
+        json.dump(data, out, separators=(",", ":"), allow_nan=False)
+
+
 def write_timeline(trace: Path, destination: Path) -> None:
-    data = timeline_data(read_trace(trace))
+    capture = read_capture(trace)
+    if trace.name == DATA_FILENAME:
+        data = capture
+    else:
+        data = timeline_data(capture.get("traceEvents", []))
+        if "kernelProvenance" in capture:
+            data["provenance"] = capture["kernelProvenance"]
     payload = json.dumps(data, separators=(",", ":"), allow_nan=False).replace("<", "\\u003c")
     html = Path(__file__).with_name("kernel_timeline.html").read_text(encoding="utf-8")
     destination.write_text(html.replace("__TRACE_DATA__", payload), encoding="utf-8")

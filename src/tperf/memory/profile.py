@@ -306,7 +306,14 @@ def record(a: argparse.Namespace) -> None:
             weights = model_breakdown(runner.model)
             if a.record == NATIVE_LOAD_PASS:  # the load phase is all this pass samples
                 raise _LoadOnly
-            _tperf_phase_first_generation(runner, config)
+            graph_capture = {"status": "not requested"}
+            if a.record == "device" and cuda and config.compile_config is not None:
+                from tperf.memory.kernel_provenance import capture_hub_nodes
+
+                with capture_hub_nodes(torch) as graph_capture:
+                    _tperf_phase_first_generation(runner, config)
+            else:
+                _tperf_phase_first_generation(runner, config)
             mark("first generation")
             if a.record == "device":
                 if cuda:
@@ -323,7 +330,7 @@ def record(a: argparse.Namespace) -> None:
                             kwargs["max_new_tokens"] = kwargs["min_new_tokens"] = max_new_tokens
                         runner.model.generate(**kwargs, streamer=BenchmarkStreamer())
 
-                    device_summary = record_device(generate, tokens, a.out, a.num_tokens_to_generate)
+                    device_summary = record_device(generate, tokens, a.out, a.num_tokens_to_generate, graph_capture)
             else:
                 _tperf_phase_generations(runner, config, iterations)
             mark("generations")

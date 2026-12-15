@@ -21,6 +21,7 @@ FILES = [
     *("host.memray.bin", "gpu_snapshot.pickle.gz", "python_summary.json", "python.folded", "time.html"),
     firefox_profile.FILENAME,
     kernel_timeline.FILENAME,
+    kernel_timeline.DATA_FILENAME,
     *("device_trace.json.gz", "device_trace_host.json.gz"),
 ]
 

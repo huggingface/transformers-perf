@@ -113,7 +113,7 @@
         min-height: 40px;
         margin-top: 8px;
       }
-      #sync-control[hidden] {
+      #sync-control[hidden], #group-control[hidden] {
         display: none;
       }
       .layout {
@@ -228,9 +228,17 @@
             </select>
           </label>
         </div>
+        <small id="provenance"></small>
+        <details id="inventory" hidden>
+          <summary></summary>
+          <ul></ul>
+        </details>
+        <label id="group-control" hidden>Group by
+          <select id="group"><option value="family">Kernel family</option><option value="caller">Hub caller</option></select>
+        </label>
         <div class="usage-scroll" tabindex="0" aria-label="Kernel usage table">
           <table>
-            <thead><tr><th>Kernel family</th><th>Launches</th><th title="Summed launch durations across GPU streams">Total time</th></tr></thead>
+            <thead><tr><th id="group-heading">Kernel family</th><th>Launches</th><th title="Summed launch durations across GPU streams">Total time</th></tr></thead>
             <tbody id="usage"></tbody>
           </table>
         </div>
@@ -241,7 +249,7 @@
     </script>
     <script>
       'use strict';
-      const { names, lanes, kernels } = JSON.parse(document.getElementById('data').textContent);
+      const { names, lanes, kernels, provenance } = JSON.parse(document.getElementById('data').textContent);
       const el = (id) => document.getElementById(id);
       const colors = {
         gemm: '#5395e2',
@@ -404,9 +412,11 @@
         }
         const family = familyByName.get(e.name);
         const description = family && family.label !== names[e.name][0] ? family.label + ' · ' : '';
+        const caller = family?.caller ? 'Called by ' + family.caller +
+          (family.revision ? '@' + family.revision : '') + ' (' + names[e.name][4] + ') · ' : '';
         const inference = family?.hub ? 'Inferred Hub match ' + family.hub + ' · ' : '';
         el('selection').textContent =
-          description + inference + names[e.name][0] +
+          description + caller + inference + names[e.name][0] +
           ' · ' +
           names[e.name][1] +
           ' · ' +
@@ -472,15 +482,57 @@
         const q = e.target.value.trim().toLowerCase();
         const indices = names.flatMap(([symbol, cat], i) => {
           const family = familyByName.get(i);
-          return [symbol, cat, family?.label, family?.hub].join(' ').toLowerCase().includes(q) ? [i] : [];
+          return [symbol, cat, family?.label, family?.hub, family?.caller, family?.revision].join(' ').toLowerCase().includes(q) ? [i] : [];
         });
         filterEvents(indices, Boolean(q));
       };
+      function hubReference(repo, revision) {
+        const label = repo + (revision ? '@' + revision.slice(0, 8) : '');
+        if (window.parent !== window) return label;
+        const link = document.createElement('a');
+        link.textContent = label;
+        link.href = 'https://huggingface.co/kernels/' + repo.split('/').map(encodeURIComponent).join('/')
+          + (revision ? '/tree/' + encodeURIComponent(revision) : '');
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        return link;
+      }
+      const byCaller = new Map();
+      for (const k of kernels) {
+        const label = k.caller ? k.caller + (k.revision ? '@' + k.revision.slice(0, 8) : '') : 'Unattributed';
+        const key = JSON.stringify([k.caller, k.revision]);
+        if (!byCaller.has(key)) byCaller.set(key, { label, launches: 0, total_us: 0, names: [] });
+        const group = byCaller.get(key);
+        group.launches += k.launches;
+        group.total_us += k.total_us;
+        group.names.push(...k.names);
+      }
+      if (provenance) {
+        el('provenance').textContent = 'Host + CUDA capture · ' + number.format(provenance.attributed_launches)
+          + ' of ' + number.format(provenance.launches) + ' launches linked to Hub callers';
+        const loaded = provenance.loaded.filter((k) => k.repo_id);
+        if (loaded.length) {
+          const inventory = el('inventory');
+          inventory.hidden = false;
+          inventory.querySelector('summary').textContent = 'Loaded Hub modules (' + loaded.length + ')';
+          for (const k of loaded) {
+            const item = document.createElement('li');
+            item.append(hubReference(k.repo_id, k.revision));
+            inventory.querySelector('ul').append(item);
+          }
+        } else if (provenance.registry === 'available' || provenance.registry === 'loader not imported') {
+          el('provenance').append(' · No Hub modules with a known repository loaded');
+        }
+        el('group-control').hidden = !provenance.attributed_launches;
+      }
       function renderUsage() {
         const metric = el('sort').value;
         const body = el('usage');
         body.replaceChildren();
-        for (const k of [...kernels].sort((a, b) => b[metric] - a[metric] || a.label.localeCompare(b.label))) {
+        const byHub = el('group').value === 'caller';
+        el('group-heading').textContent = byHub ? 'Hub caller' : 'Kernel family';
+        const rows = byHub ? [...byCaller.values()] : [...kernels];
+        for (const k of rows.sort((a, b) => b[metric] - a[metric] || a.label.localeCompare(b.label))) {
           const row = body.insertRow(), cell = row.insertCell();
           const button = document.createElement('button');
           button.className = 'family';
@@ -490,20 +542,17 @@
             filterEvents(k.names, true);
           };
           cell.append(button);
-          if (k.hub) {
+          if (k.caller) {
+            const info = document.createElement('small');
+            info.append('Called by ', hubReference(k.caller, k.revision));
+            info.style.display = 'block';
+            cell.append(info);
+          }
+          if (k.hub && k.hub !== k.caller) {
             const info = document.createElement('small');
             info.title = 'Matched by CUDA symbol. Other packages can compile the same implementation.';
             info.append('Inferred Hub match · ');
-            if (window.parent === window) {
-              const link = document.createElement('a');
-              link.textContent = k.hub;
-              link.href = 'https://huggingface.co/kernels/' + k.hub;
-              link.target = '_blank';
-              link.rel = 'noopener noreferrer';
-              info.append(link);
-            } else {
-              info.append(k.hub);
-            }
+            info.append(hubReference(k.hub));
             cell.append(info);
           }
           row.insertCell().textContent = number.format(k.launches);
@@ -516,7 +565,7 @@
         }
         el('sort').disabled = kernels.length < 2;
       }
-      el('sort').onchange = renderUsage;
+      el('group').onchange = el('sort').onchange = renderUsage;
       renderUsage();
       for (const [cat, color] of Object.entries(colors)) {
         if (!groups.has(cat)) continue;

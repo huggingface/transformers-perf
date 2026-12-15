@@ -415,10 +415,14 @@ def gap_attribution(events: list[dict], min_gap_us: float = 10.0) -> dict | None
 # -------------------------------------------------------------------------------------------------------------- record
 
 
-def read_trace(path: Path) -> list[dict]:
+def read_capture(path: Path) -> dict:
     opener = gzip.open if path.suffix == ".gz" else open
     with opener(path, "rt") as f:
-        return json.load(f).get("traceEvents", [])
+        return json.load(f)
+
+
+def read_trace(path: Path) -> list[dict]:
+    return read_capture(path).get("traceEvents", [])
 
 
 def _gzip(src: Path, dst: Path) -> None:
@@ -428,7 +432,7 @@ def _gzip(src: Path, dst: Path) -> None:
     src.unlink()
 
 
-def record_device(generate, tokens: int, out: Path, gen_tokens: int | None = None) -> dict:
+def record_device(generate, tokens: int, out: Path, gen_tokens: int | None = None, graph_capture=None) -> dict:
     """The device generations (generate() runs one, warmed up), their traces written to out -> the device summary.
     generate(n) runs n new tokens; gen_tokens is the scenario's token count, for the prefill/decode kernel split."""
     import torch
@@ -478,9 +482,36 @@ def record_device(generate, tokens: int, out: Path, gen_tokens: int | None = Non
         generate()
         torch.cuda.synchronize()
     prof.export_chrome_trace(str(raw))
-    attribution = gap_attribution(read_trace(raw))
-    _gzip(raw, out / "device_trace_host.json.gz")
-    return {"syncs": syncs, "idle": idle, "attribution": attribution, "kernels": kernels}
+    from tperf.memory.kernel_provenance import annotate, graph_tags, loaded_kernels
+    from tperf.memory.kernel_timeline import write_activity
+
+    with raw.open() as stream:
+        capture = json.load(stream)
+    events = capture["traceEvents"]
+    attribution = gap_attribution(events)
+    loaded, registry_status = loaded_kernels()
+    annotations = {}
+    if graph_capture and graph_capture["status"] == "enabled":
+        annotations = graph_tags()
+    provenance = {
+        **annotate(events, loaded, annotations),
+        "registry": registry_status,
+        "loaded": [{k: v for k, v in entry.items() if k != "directory"} for entry in loaded],
+        "graph_capture": graph_capture,
+        "hub_graph_nodes": sum(bool(a.get("Hub caller")) for a in annotations.values()),
+    }
+    capture["kernelProvenance"] = provenance
+    with gzip.open(out / "device_trace_host.json.gz", "wt", compresslevel=6) as stream:
+        json.dump(capture, stream, separators=(",", ":"))
+    raw.unlink()
+    write_activity(capture, out)
+    return {
+        "syncs": syncs,
+        "idle": idle,
+        "attribution": attribution,
+        "kernels": kernels,
+        "kernel_provenance": provenance,
+    }
 
 
 # ------------------------------------------------------------------------------------------------------------ findings
