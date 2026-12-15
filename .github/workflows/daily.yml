@@ -1,0 +1,136 @@
+# The daily benchmark (tperf.daily.main) on a one-GPU bench runner group, published to the dataset like a bench box's.
+#
+# tperf comes from this checkout (src/ mounted over /opt/bench/src, scenarios/ over /opt/bench/daily/scenarios); the
+# image only provides the toolchain. The rows carry TPERF_INSTANCE_TYPE, which the dashboard's box list matches.
+#
+# This repository is public and these are self-hosted runners: the only triggers are the schedule and a manual
+# dispatch (write access), and the Hub token lives in the `bench-publish` environment, which only `main` may use.
+# The job runs transformers main and tperf main, nothing from a pull request.
+name: Daily benchmark (runner)
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      suites:
+        description: "Suites to run (empty: the daily's default for this runner)"
+        default: ""
+      label_prefix:
+        description: "Row label prefix: the dashboard shows daily-* only, so use another one for a trial run"
+        default: daily
+      main_sha:
+        description: "transformers commit to benchmark (empty: latest main)"
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-runner
+  cancel-in-progress: false
+
+jobs:
+  daily:
+    runs-on:
+      group: aws-g5-bench-8xl
+    environment: bench-publish
+    timeout-minutes: 240
+    env:
+      IMAGE: ghcr.io/huggingface/tperf-bench:tperf-8eb26e99-tf-pinned
+      # This runner's box: one A10G, so every suite takes GPU 0 in turn. The tensor parallel suite needs two GPUs.
+      DAILY_SUITES: ${{ inputs.suites || 'llama2-7b gemma3-1b-sliding serve-qwen3-1.7b processors rustlib' }}
+      SUITE_GPUS: llama2-7b=0 gemma3-1b-sliding=0 serve-qwen3-1.7b=0
+      GPU_NUMA_MAP: "0"
+      NCORES: "8"
+      LABEL_PREFIX: ${{ inputs.label_prefix || 'daily' }}
+      MAIN_SHA: ${{ inputs.main_sha }}
+      TPERF_INSTANCE_TYPE: g5.8xlarge
+      # git inside the bench container (uid 1000) on the checkout (uid 1001)
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: safe.directory
+      GIT_CONFIG_VALUE_0: "*"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0  # the harness version is the last commit that changed src/tperf/harness
+
+      - name: Pull the bench image
+        run: |
+          for i in 1 2 3 4 5; do docker pull --quiet "$IMAGE" && exit 0; echo "pull failed, retry $i"; sleep $((i * 30)); done
+          exit 1
+
+      - name: Harness version
+        run: |
+          # As `tperf deploy` writes it; the container reads VERSION instead of git (the checkout is uid 1001's)
+          v=$(git log -1 --format=%h -- src/tperf/harness)
+          git diff --quiet HEAD -- src/tperf/harness || v="$v-dirty"
+          echo "$v" > src/tperf/harness/VERSION
+          echo "harness $v"
+
+      - name: Shared directories
+        run: |
+          # The bench container runs as the image's user (uid 1000); the runner is uid 1001
+          mkdir -p results "$RUNNER_TEMP/cache"
+          chmod 0777 results "$RUNNER_TEMP/cache"
+          docker volume create tperf-tune >/dev/null
+
+      - name: Start the tuner (page-cache drop)
+        run: |
+          docker run -d --name tperf-tuner --privileged --user 0 \
+            -v "$GITHUB_WORKSPACE/src:/opt/bench/src:ro" -v tperf-tune:/run/tperf-tune \
+            "$IMAGE" python3 /opt/bench/src/tperf/host/pod_tune.py serve
+          for _ in $(seq 30); do docker exec tperf-tuner test -S /run/tperf-tune/tune.sock && break; sleep 1; done
+          docker logs tperf-tuner
+
+      - name: Lock GPU clocks
+        run: |
+          # As tperf.host.prepare locks them on a bench box
+          docker run --rm --privileged --user 0 --gpus all "$IMAGE" \
+            bash -c 'nvidia-smi -lgc 1500,1500 && nvidia-smi -lmc 6251,6251'
+
+      - name: Daily benchmark
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          if [ -z "$HF_TOKEN" ]; then echo "::error::no HF_TOKEN in the bench-publish environment"; exit 1; fi
+          docker run --rm --gpus all --shm-size=8g --cap-add SYS_PTRACE \
+            -v "$GITHUB_WORKSPACE/src:/opt/bench/src:ro" \
+            -v "$GITHUB_WORKSPACE/scenarios:/opt/bench/daily/scenarios:ro" \
+            -v "$GITHUB_WORKSPACE/results:/opt/bench/daily/results" \
+            -v "$RUNNER_TEMP/cache:/opt/bench/cache" -v tperf-tune:/run/tperf-tune \
+            -e TPERF_CONTAINER=1 -e PYTHONPATH=/opt/bench/src -e HF_TOKEN \
+            -e DAILY_SUITES -e SUITE_GPUS -e GPU_NUMA_MAP -e NCORES -e LABEL_PREFIX -e MAIN_SHA -e TPERF_INSTANCE_TYPE \
+            -e GIT_CONFIG_COUNT -e GIT_CONFIG_KEY_0 -e GIT_CONFIG_VALUE_0 \
+            "$IMAGE" /usr/bin/python3 -m tperf.daily.main 2>&1 | tee "$RUNNER_TEMP/daily.log"
+          exit "${PIPESTATUS[0]}"
+
+      - name: Reset GPU clocks
+        if: always()
+        run: |
+          docker run --rm --privileged --user 0 --gpus all "$IMAGE" bash -c 'nvidia-smi -rgc && nvidia-smi -rmc' || true
+          docker rm -f tperf-tuner >/dev/null 2>&1 || true
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Daily benchmark on \`aws-g5-bench-8xl\` ($TPERF_INSTANCE_TYPE, label $LABEL_PREFIX-*)"
+            echo '```'
+            grep -E "Z (main|harness|error|warning|done)|^stage" "$RUNNER_TEMP/daily.log" 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: daily-${{ github.run_id }}
+          path: results/
+          retention-days: 30
+          if-no-files-found: ignore

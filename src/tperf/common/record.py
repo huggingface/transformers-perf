@@ -47,7 +47,10 @@ def sh(*cmd: str) -> str:
 
 
 def instance_type() -> str:
-    """EC2 instance type via IMDSv2, empty elsewhere."""
+    """TPERF_INSTANCE_TYPE if set (a CI job container cannot reach the metadata service), else the EC2 instance type
+    via IMDSv2, empty elsewhere. It keys the series and names the dashboard's bench box that ran them."""
+    if os.environ.get("TPERF_INSTANCE_TYPE"):
+        return os.environ["TPERF_INSTANCE_TYPE"]
     try:
         req = urllib.request.Request(
             "http://169.254.169.254/latest/api/token",
