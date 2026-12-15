@@ -58,7 +58,10 @@ jobs:
         shell: bash
     steps:
       - name: Pull the bench image
-        run: docker pull --quiet "$IMAGE"
+        run: |
+          # GHCR answers concurrent anonymous pulls with retry-after
+          for i in 1 2 3 4 5; do docker pull --quiet "$IMAGE" && exit 0; sleep $((i * 20)); done
+          exit 1
 
       - name: Write the probe, the decode loop and the analysis
         run: |
