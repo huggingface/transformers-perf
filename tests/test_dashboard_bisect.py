@@ -110,3 +110,28 @@ def test_a_tp_run_is_its_own_series_even_with_the_one_gpu_scenario_name():
     assert series["llama2-7b-tp2"]["points"][0]["values"]["e2e"][0] == 2840.0
     assert "tensor parallel" in series["llama2-7b-tp2"]["scenario"]
     assert "tensor parallel" not in series["llama2-7b"]["scenario"]
+
+
+def test_two_boxes_running_the_daily_get_their_own_series_and_labels():
+    from tperf.common.record import series_key
+    from tperf.dashboard.build import hosts, main_series, rustlib_series
+
+    vm = generate_row("daily-llama2-7b", False, "2026-12-16", 2277.0)
+    runner = generate_row("daily-llama2-7b", False, "2026-12-16", 2273.0) | {"instance_type": "g5.8xlarge"}
+    for r in (vm, runner):
+        r["series_key"] = series_key(r)
+    series = sorted(main_series([vm, runner]), key=lambda s: s["gpu"])
+    assert [s["gpu"] for s in series] == ["NVIDIA A10G #0 · g5.12xlarge", "NVIDIA A10G #0 · g5.8xlarge"]
+    assert (
+        hosts([vm, runner])
+        == "g5.12xlarge · NVIDIA A10G · SM clock 1500 MHz / g5.8xlarge · NVIDIA A10G · SM clock 1500 MHz"
+    )
+
+    rust = {"label": "daily-rustlib", "source": "main", "name": "tok-b1", "bench": "tokenize", "success": True,
+            "started_at": "2026-12-16T04:00:00", "commit_id": "c" * 40, "tokens_per_s": 1.0e6, "cpu_model": "EPYC"}  # fmt: skip
+    rows = [
+        rust | {"group_id": "a", "instance_type": "g5.12xlarge"},
+        rust | {"group_id": "b", "instance_type": "g5.8xlarge"},
+    ]
+    keys = sorted(s["key"] for s in rustlib_series(rows))
+    assert keys == ["tok-b1 @ g5.12xlarge", "tok-b1 @ g5.8xlarge"]

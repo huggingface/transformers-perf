@@ -283,7 +283,7 @@ def main_series(rows: list[dict]) -> list[dict]:
                 "suite": first["label"].removeprefix("daily-"),
                 "model": first["model_id"],
                 "scenario": scenario_label(first),
-                "gpu": f"{first.get('gpu_name')} #{first.get('gpu_index')}",
+                "gpu": on_box(f"{first.get('gpu_name')} #{first.get('gpu_index')}", first),
                 "instance_type": first.get("instance_type"),  # which bench box ran it (the dashboard's box list)
                 "points": points,
                 "bisect": bisect_job(srows[-1]),
@@ -336,6 +336,29 @@ def processor_job(row: dict) -> dict:
     return {"bench": "processors", "processors": line, "name": row["name"]}
 
 
+def box_key(name: str, row: dict) -> str:
+    """A CPU suite's series key: its scenario name, and the box when the row names one (two boxes run the daily)."""
+    return f"{name} @ {row['instance_type']}" if row.get("instance_type") else name
+
+
+def on_box(where: str, row: dict) -> str:
+    """A card's hardware line, ending with the box (instance type) that ran it."""
+    return f"{where} · {row['instance_type']}" if row.get("instance_type") else where
+
+
+def hosts(rows: list[dict]) -> str:
+    """The page header's hardware: every box that ran the latest day's daily, one "instance · GPU · clock" each."""
+    if not rows:
+        return ""
+    day = max(r.get("started_at") or "" for r in rows)[:10]
+    seen = dict.fromkeys(
+        f"{r.get('instance_type', '')} · {r.get('gpu_name', '')} · SM clock {r.get('sm_clock_mhz', '')} MHz"
+        for r in rows
+        if (r.get("started_at") or "")[:10] == day
+    )
+    return " / ".join(seen)
+
+
 def every_day(series: list[dict]) -> list[dict]:
     """Only what runs every day. A series is kept if it has a point in the latest daily run (a series whose settings
     changed gets a new key and stops getting points), with the metrics that have a value in each of its points of the
@@ -365,7 +388,7 @@ def processor_series(rows: list[dict]) -> list[dict]:
     daily = [r for r in rows if (r.get("label") or "").startswith("daily-") and r.get("source") == "main"]
     by_name: dict[str, list[dict]] = defaultdict(list)
     for r in daily:
-        by_name[r["name"]].append(r)
+        by_name[box_key(r["name"], r)].append(r)
     series = []
     for name, srows in by_name.items():
         groups: dict[str, list[dict]] = defaultdict(list)
@@ -412,7 +435,7 @@ def processor_series(rows: list[dict]) -> list[dict]:
                 "bisect": processor_job(srows[-1]),
                 "model": r0["model"],
                 "scenario": " · ".join(parts),
-                "gpu": where,
+                "gpu": on_box(where, r0),
                 "points": points,
             }
         )
@@ -426,7 +449,7 @@ def rustlib_series(rows: list[dict]) -> list[dict]:
     daily = [r for r in rows if (r.get("label") or "").startswith("daily-") and r.get("source") == "main"]
     by_name: dict[str, list[dict]] = defaultdict(list)
     for r in daily:
-        by_name[r["name"]].append(r)
+        by_name[box_key(r["name"], r)].append(r)
     series = []
     for name, srows in by_name.items():
         r0 = srows[0]
@@ -463,7 +486,7 @@ def rustlib_series(rows: list[dict]) -> list[dict]:
             "suite": "rustlib",
             "model": "tokenizers" if is_tok else "safetensors",
             "scenario": scenario,
-            "gpu": where,
+            "gpu": on_box(where, r0),
             "points": points,
         })  # fmt: skip
     return every_day(sorted(series, key=lambda s: (s["model"], s["scenario"])))
@@ -598,10 +621,9 @@ def build(
     dataset: str = DATASET,
 ) -> dict[str, dict]:
     """Page file name -> page data. With `reports` (memory_reports), pages["_memory"] lists the reports to copy."""
-    latest = max(rows, key=lambda r: r["started_at"]) if rows else {}
     common = {
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"),
-        "host": f"{latest.get('instance_type', '')} · {latest.get('gpu_name', '')} · SM clock {latest.get('sm_clock_mhz', '')} MHz",
+        "host": hosts(rows),
         "metrics": {k: {"label": v[1], "unit": v[2], "higher_is_better": v[3]} for k, v in METRICS.items()},
     }
     series = main_series(rows)
