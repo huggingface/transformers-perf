@@ -246,3 +246,39 @@ def test_profiler_paths_and_py314_warnings_frames():
     warn = ("/usr/lib/python3.14/_py_warnings.py", 230, "_showwarnmsg")
     s = summarize_syncs([[SAMPLE, STOP, TORCH, warn]], tokens=1, generations=1)
     assert s["sites"][0]["site"] == "transformers/generation/utils.py:395 __call__"
+
+
+def test_time_report_tabs_have_addresses_and_gpu_activity_comes_first():
+    from tperf.memory.report import render_time_body
+
+    profile = {"model_id": "m", "config": {"attn_implementation": "sdpa"}, "marks": [], "device": device(0.2, 1.0)}
+    python = {"rate": 100, "samples": 10, "seconds": 0.1, "groups": []}
+    body = render_time_body(profile, python, {})
+    assert body.index("href='#gpu-activity'") < body.index("href='#host-time'")
+    assert "<section id='gpu-activity' class='pass-panel default'>" in body
+    assert "<section id='host-time' class='pass-panel'>" in body
+
+
+def test_extra_gpu_captures_are_versions_of_the_gpu_activity_panel():
+    from tperf.memory.report import render_time_body
+
+    own = {"model_id": "m", "config": {"attn_implementation": "sdpa"}, "marks": [], "device": device(0.2, 1.0)}
+    compiled = {
+        "model_id": "m",
+        "config": {"attn_implementation": "sdpa", "compile_kwargs": {}},
+        "device": device(0.02, 1.0),
+    }
+    python = {"rate": 100, "samples": 10, "seconds": 0.1, "groups": []}
+    body = render_time_body(own, python, {}, [(compiled, {"kernel_timeline": "/benchmarks/memory/g-gpu/k.html"})])
+    gpu = body[body.index("id='gpu-activity'") : body.index("id='host-time'")]
+    assert "<legend>Capture</legend>" in gpu
+    assert gpu.index("sdpa · compiled") < gpu.index("sdpa · eager (this profile)")
+    assert "/benchmarks/memory/g-gpu/k.html" in gpu
+
+
+def test_a_device_only_capture_builds_a_publishable_report(tmp_path):
+    profile = {"model_id": "m", "config": {"attn_implementation": "sdpa", "compile_kwargs": {}}, "marks": [],
+               "passes": ["device"], "device": device(0.2, 1.0)}  # fmt: skip
+    (tmp_path / "profile.json").write_text(json.dumps(profile))
+    build(tmp_path)
+    assert (tmp_path / "report.html").exists() and "Does the GPU wait" in (tmp_path / "time.html").read_text()

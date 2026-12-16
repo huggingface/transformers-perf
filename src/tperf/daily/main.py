@@ -21,6 +21,9 @@ shapes and first scenario, every allocation recorded), then one time profile per
 with py-spy on the server, tperf.serve.bench --profile -> tperf.serve.report), published to memory/<month>/<group>/ in
 the dataset and linked from the dashboard's daily points. MEMORY_PROFILE=0 skips them; a failed profile is logged and
 fails nothing.
+After each memory profile, GPU_CAPTURES: GPU activity captures of the suite's scenario in other configurations
+(compiled ones record the Kernel Hub callers), published as <group>-gpu-<attn>-<mode>; the dashboard shows them in the
+profile's time report as versions of its GPU activity. GPU_CAPTURES= skips them.
 Skipped (exit 0) if a benchmark is already running on the host.
 In a bench pod (KUBERNETES_SERVICE_HOST set, see docs/kubernetes.md) or a CI job container (TPERF_CONTAINER=1): the
 host is tuned by its node, and the per-run page-cache drop is asked of the pod's tuner sidecar
@@ -64,6 +67,12 @@ LABEL_PREFIX = os.environ.get("LABEL_PREFIX") or "daily"  # rows are <prefix>-<s
 NCORES = int(os.environ.get("NCORES") or 8)
 GPU_NUMA_MAP = [int(n) for n in (os.environ.get("GPU_NUMA_MAP") or "0 0 0 0 1 1 1 1").split()]
 MEMORY_PROFILE = os.environ.get("MEMORY_PROFILE", "1") != "0"
+# GPU activity captures (tperf.memory.profile --device-only) per GPU suite after its memory profile, "<attn>:<compiled|
+# eager>" each, published as <group>-gpu-<attn>-<mode> and shown in the profile's time report as versions of its GPU
+# activity (compiled ones record the Kernel Hub callers). A capture with the profile's own configuration is skipped.
+GPU_CAPTURES = os.environ.get(
+    "GPU_CAPTURES", "sdpa:compiled flash_attention_2:compiled flash_attention_2:eager"
+).split()
 IN_POD = bool(os.environ.get("KUBERNETES_SERVICE_HOST") or os.environ.get("TPERF_CONTAINER"))  # or a CI job container
 CACHE = os.environ.get("BENCH_CACHE") or ("/opt/bench/cache" if IN_POD else "/mnt/cache")
 PROC_PYTHONPATH_EXTRA = "/opt/bench/proc-deps"  # torchvision and Pillow, not in the tbv2-venv
@@ -206,6 +215,31 @@ def gpu_batches(suites: list[str], table: dict) -> list[list[str]]:
     return batches + [[s] for s in suites if "," in table[s][0]]
 
 
+def suite_shapes(args: str) -> list[str]:
+    """The suite's shapes (-b/-s/-n); its warmup and iteration counts are for timing, not for a profile."""
+    shapes = shlex.split(ARGS or args)
+    return [x for i, x in enumerate(shapes) if x in ("-b", "-s", "-n") or (i and shapes[i - 1] in ("-b", "-s", "-n"))]
+
+
+def gpu_captures(suite: str) -> list[tuple[str, str]]:
+    """GPU_CAPTURES for a suite, (attn, "compiled" | "eager") each, without the one its memory profile already is (the
+    first scenario of its file, else sdpa uncompiled: tperf.memory.profile's default)."""
+    scen = SUITES[suite][3]
+    own = {"attn_implementation": "sdpa"}
+    if scen and Path(scen).is_file():
+        own = next(json.loads(line) for line in Path(scen).read_text().splitlines() if line.startswith("{"))
+    own_key = (
+        own.get("attn_implementation", "sdpa"),
+        "compiled" if own.get("compile_kwargs") is not None else "eager",
+    )
+    out = []
+    for item in GPU_CAPTURES:
+        attn, _, mode = item.partition(":")
+        if mode in ("compiled", "eager") and (attn, mode) != own_key:
+            out.append((attn, mode))
+    return out
+
+
 def default_suites() -> list[str]:
     """DAILY_SUITES (this box's, from /opt/bench/tperf.env), else every suite but the opt-in ones."""
     if os.environ.get("DAILY_SUITES"):
@@ -331,6 +365,39 @@ class Daily:
         Informative only."""
         for batch in gpu_batches([s for s in suites if "," not in SUITES[s][0]], SUITES):  # no TP profile
             self.run_memory_batch(batch)
+            self.run_gpu_captures(batch)
+
+    def run_gpu_captures(self, suites: list[str]) -> None:
+        """GPU_CAPTURES for each suite whose memory profile ran: one device pass each, suites in parallel when their
+        GPUs differ, captures of one suite in turn. Informative only."""
+        todo = {s: gpu_captures(s) for s in suites if (self.out / s / "memory" / "report.html").exists()}
+        slot = slots(list(todo), SUITES)
+        for i in range(max((len(c) for c in todo.values()), default=0)):
+            procs = []
+            for s, captures in todo.items():
+                if i >= len(captures):
+                    continue
+                attn, mode = captures[i]
+                gpu, model, args, _ = SUITES[s]
+                d = self.out / s / f"gpu-{attn}-{mode}"
+                d.mkdir(parents=True, exist_ok=True)
+                env = dict(os.environ, PYTHONPATH=f"{SRC}:{self.w}/src", CUDA_VISIBLE_DEVICES=str(gpu))
+                with open(d / "profile.log", "w") as logf:
+                    proc = subprocess.Popen(
+                        argv(*pin(cpus_for(node_of(gpu), slot[s]), node_of(gpu)),
+                         *module("memory.profile"),
+                         "--model-id", model, "--out", d, "--device-only", "--attn", attn, *suite_shapes(args),
+                         *(["--compile-mode", "default"] if mode == "compiled" else [])),
+                        cwd="/tmp", env=env, stdout=logf, stderr=subprocess.STDOUT,
+                    )  # fmt: skip
+                procs.append((s, d, proc))
+            for s, d, proc in procs:
+                if proc.wait() or not (d / "report.html").exists():
+                    log(f"warning: GPU capture {d.name} of {s} failed, see {d}/profile.log")
+                    continue
+                group = f"{self.stamp}-{LABEL_PREFIX}-{s}-{d.name}"
+                if not last_line([*module("memory.publish"), d, "--repo", PUBLISH_REPO, "--group", group], f"{s}: "):
+                    log(f"warning: publishing GPU capture {d.name} of {s} failed")
 
     def run_memory_batch(self, suites: list[str]) -> None:
         procs = []
@@ -338,13 +405,7 @@ class Daily:
         for s in suites:
             gpu, model, args, scen = SUITES[s]
             node = node_of(gpu)
-            shapes = shlex.split(ARGS or args)
-            # The suite's shapes; its warmup and iteration counts are for timing, not for this
-            keep = [
-                x
-                for i, x in enumerate(shapes)
-                if x in ("-b", "-s", "-n") or (i and shapes[i - 1] in ("-b", "-s", "-n"))
-            ]
+            keep = suite_shapes(args)
             d = self.out / s / "memory"
             d.mkdir(parents=True, exist_ok=True)
             env = dict(os.environ, PYTHONPATH=f"{SRC}:{self.w}/src", CUDA_VISIBLE_DEVICES=str(gpu))
