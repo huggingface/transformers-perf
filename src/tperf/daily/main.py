@@ -419,9 +419,12 @@ class Daily:
                 )  # fmt: skip
             procs.append((s, d, proc))
         for s, d, proc in procs:
-            if proc.wait() or not (d / "report.html").exists():
+            failed = proc.wait()
+            if not (d / "report.html").exists():
                 log(f"warning: memory profile of {s} failed, see {self.out}/{s}/memory.log")
                 continue
+            if failed:  # a pass failed, the report has the others and says which: published anyway
+                log(f"warning: memory profile of {s} is partial, see {self.out}/{s}/memory.log")
             group = f"{self.stamp}-{LABEL_PREFIX}-{s}"
             if not last_line([*module("memory.publish"), d, "--repo", PUBLISH_REPO, "--group", group], f"{s}: "):
                 log(f"warning: publishing the memory profile of {s} failed")
