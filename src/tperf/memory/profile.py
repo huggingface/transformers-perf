@@ -90,6 +90,12 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--stacks", choices=["python", "all"], default="python", help="GPU stacks: all adds C++ frames")
     p.add_argument("--no-memray", action="store_true", help="skip the host pass")
     p.add_argument("--no-native", action="store_true", help="memray without native (C/C++) stacks: much faster")
+    p.add_argument(
+        "--cuda-before-memray",
+        action="store_true",
+        help="start CUDA before the host pass's memray tracker (its startup allocations are then not tracked): in a "
+        "bench runner's container, CUDA fails to initialize under memray",
+    )
     p.add_argument("--no-python", action="store_true", help="skip the python pass (py-spy)")
     p.add_argument(
         "--python-iterations",
@@ -292,6 +298,9 @@ def record(a: argparse.Namespace) -> None:
         file_format = memray.FileFormat.ALL_ALLOCATIONS if a.memray_all else memray.FileFormat.AGGREGATED_ALLOCATIONS
         host_bin = a.out / "host.memray.bin"
         host_bin.unlink(missing_ok=True)
+        if cuda and a.cuda_before_memray:
+            torch.cuda.init()
+            torch.cuda.synchronize()
         tracker = memray.Tracker(host_bin, native_traces=not a.no_native, file_format=file_format)
         tracker.__enter__()
     if gpu_pass:
