@@ -22,6 +22,9 @@ on:
       main_sha:
         description: "transformers commit to benchmark (empty: latest main)"
         default: ""
+      memory_args:
+        description: "Extra tperf.memory.profile options for the memory profiles, e.g. --no-native"
+        default: ""
 
 permissions:
   contents: read
@@ -45,6 +48,7 @@ jobs:
       NCORES: "8"
       LABEL_PREFIX: ${{ inputs.label_prefix || 'daily' }}
       MAIN_SHA: ${{ inputs.main_sha }}
+      MEMORY_PROFILE_ARGS: ${{ inputs.memory_args }}
       TPERF_INSTANCE_TYPE: g5.8xlarge
       # git inside the bench container (uid 1000) on the checkout (uid 1001)
       GIT_CONFIG_COUNT: "1"
@@ -105,7 +109,7 @@ jobs:
             -v "$GITHUB_WORKSPACE/results:/opt/bench/daily/results" \
             -v "$RUNNER_TEMP/cache:/opt/bench/cache" -v tperf-tune:/run/tperf-tune \
             -e TPERF_CONTAINER=1 -e PYTHONPATH=/opt/bench/src -e HF_TOKEN \
-            -e DAILY_SUITES -e SUITE_GPUS -e GPU_NUMA_MAP -e NCORES -e LABEL_PREFIX -e MAIN_SHA -e TPERF_INSTANCE_TYPE \
+            -e DAILY_SUITES -e SUITE_GPUS -e GPU_NUMA_MAP -e NCORES -e LABEL_PREFIX -e MAIN_SHA -e MEMORY_PROFILE_ARGS -e TPERF_INSTANCE_TYPE \
             -e GIT_CONFIG_COUNT -e GIT_CONFIG_KEY_0 -e GIT_CONFIG_VALUE_0 \
             "$IMAGE" /usr/bin/python3 -m tperf.daily.main 2>&1 | tee "$RUNNER_TEMP/daily.log"
           exit "${PIPESTATUS[0]}"

@@ -67,6 +67,7 @@ LABEL_PREFIX = os.environ.get("LABEL_PREFIX") or "daily"  # rows are <prefix>-<s
 NCORES = int(os.environ.get("NCORES") or 8)
 GPU_NUMA_MAP = [int(n) for n in (os.environ.get("GPU_NUMA_MAP") or "0 0 0 0 1 1 1 1").split()]
 MEMORY_PROFILE = os.environ.get("MEMORY_PROFILE", "1") != "0"
+MEMORY_PROFILE_ARGS = os.environ.get("MEMORY_PROFILE_ARGS", "").split()  # extra tperf.memory.profile options
 # GPU activity captures (tperf.memory.profile --device-only) per GPU suite after its memory profile, "<attn>:<compiled|
 # eager>" each, published as <group>-gpu-<attn>-<mode> and shown in the profile's time report as versions of its GPU
 # activity (compiled ones record the Kernel Hub callers). A capture with the profile's own configuration is skipped.
@@ -413,7 +414,7 @@ class Daily:
                 proc = subprocess.Popen(
                     argv(*pin(cpus_for(node, slot[s]), node),
                      *module("memory.profile"),
-                     "--model-id", model, "--out", d, "--no-keep-snapshot", "--python-native-load", *keep,
+                     "--model-id", model, "--out", d, "--no-keep-snapshot", "--python-native-load", *keep, *MEMORY_PROFILE_ARGS,
                      *(["--config-file", scen, "--scenario-index", 0] if scen else [])),
                     cwd="/tmp", env=env, stdout=logf, stderr=subprocess.STDOUT,
                 )  # fmt: skip
