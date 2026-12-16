@@ -98,6 +98,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="generations after the first one in the python pass (default 10: enough samples)",
     )
     p.add_argument("--no-device", action="store_true", help="skip the device pass (host syncs, GPU idle time)")
+    p.add_argument("--device-only", action="store_true", help="only the device pass: a GPU activity capture of the "
+                   "scenario (the daily's extra configurations), no memory or host time")  # fmt: skip
     p.add_argument("--python-rate", type=int, default=200, help="py-spy samples per second (default 200)")
     p.add_argument("--python-native", action="store_true", help="py-spy with native (C/C++) frames over the whole "
                    "python pass: py-spy then pauses the process at every sample, which distorts the phase times")  # fmt: skip
@@ -128,7 +130,7 @@ def main(argv: list[str] | None = None) -> None:
 
     native_load = a.python_native_load and not a.python_native and not a.no_python
     for name in (*PASSES, NATIVE_LOAD_PASS):
-        if (
+        if (a.device_only and name != "device") or (
             (name == "host" and a.no_memray)
             or (name == "python" and a.no_python)
             or (name == "device" and a.no_device)
@@ -152,7 +154,7 @@ def main(argv: list[str] | None = None) -> None:
     passes = {n: json.loads(f.read_text()) for n in PASSES if (f := a.out / f"profile.{n}.json").exists()}
     if not passes:
         sys.exit(f"no pass recorded anything: {'; '.join(errors)}")
-    profile = dict(passes.get("host") or passes.get("gpu") or passes["python"])
+    profile = dict(passes.get("host") or passes.get("gpu") or passes.get("python") or passes["device"])
     if "gpu" in passes:
         profile["gpu_marks"] = passes["gpu"]["marks"]
         for key in ("gpu_name", "gpu_memory_total_mb"):

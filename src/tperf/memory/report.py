@@ -1358,9 +1358,12 @@ def render(profile: dict, gpu: dict | None, host: dict | None, links: dict, pyth
     )
 
 
-def render_time_body(profile: dict, python: dict | None, links: dict) -> str:
+def render_time_body(
+    profile: dict, python: dict | None, links: dict, gpu_versions: list[tuple[dict, dict]] | None = None
+) -> str:
     """The time report: the python pass of the profile run, with the same guarantees as render_body (no script, every
-    value escaped). links: "memory" (the memory report), "python_stacks" (the folded stacks)."""
+    value escaped). links: "memory" (the memory report), "python_stacks" (the folded stacks). gpu_versions: extra GPU
+    captures of the same scenario, (profile, links) each, shown as versions of the GPU activity panel."""
     links = {**links, "code": code_refs(profile)}
     parts = [
         f"<div class='mem time-report'><h1>{esc(time_title_of(profile))}</h1>",
@@ -1374,14 +1377,14 @@ def render_time_body(profile: dict, python: dict | None, links: dict) -> str:
     found, passed = found + device_found, passed + device_passed
     if found or passed:
         parts.append(checks_box(found, passed))
-    device = profile.get("device")
-    gpu_panel = device_section(device, links)
+    gpu_panel = gpu_activity(profile, links, gpu_versions or [])
     if python and gpu_panel:
         parts.append(
-            time_choices(
-                "time-pass",
-                "Profiling pass",
-                [("Sampled host time", python_section(python, links, heading=False)), ("GPU activity", gpu_panel)],
+            pass_tabs(
+                [
+                    ("gpu-activity", "GPU activity", gpu_panel),
+                    ("host-time", "Sampled host time", python_section(python, links, heading=False)),
+                ]
             )
         )
     else:
@@ -1389,6 +1392,42 @@ def render_time_body(profile: dict, python: dict | None, links: dict) -> str:
         parts.append(gpu_panel)
     parts.append("</div>")
     return "".join(parts)
+
+
+def capture_label(profile: dict) -> str:
+    """A GPU capture's configuration, e.g. "sdpa · compiled"."""
+    config = profile.get("config") or {}
+    mode = "compiled" if config.get("compile_kwargs") is not None else "eager"
+    return f"{config.get('attn_implementation') or '?'} · {mode}"
+
+
+def gpu_activity(profile: dict, links: dict, versions: list[tuple[dict, dict]]) -> str:
+    """The GPU activity panel: the profile's own device pass, and each extra GPU capture of the same scenario (another
+    configuration, e.g. compiled, which records the Kernel Hub callers), newest kind first, one shown at a time."""
+    panels = [
+        (esc(capture_label(p)), panel)
+        for p, extra in versions
+        if (panel := device_section(p.get("device"), {**extra, "code": links.get("code")}))
+    ]
+    own = device_section(profile.get("device"), links)
+    if own:
+        panels.append((esc(capture_label(profile)) + " (this profile)", own))
+    if len(panels) < 2:
+        return panels[0][1] if panels else ""
+    return time_choices("gpu-capture", "Capture", panels)
+
+
+def pass_tabs(tabs: list[tuple[str, str, str]]) -> str:
+    """Tabs with their own address (#id), no script: the targeted panel shows, else the first (time_report.css, which
+    names the ids). Callers escape labels and panels."""
+    nav = "".join(
+        f"<a href='#{i}' class='{'default' if n == 0 else ''}'>{label}</a>" for n, (i, label, _) in enumerate(tabs)
+    )
+    panels = "".join(
+        f"<section id='{i}' class='pass-panel{' default' if n == 0 else ''}'>{panel}</section>"
+        for n, (i, _, panel) in enumerate(tabs)
+    )
+    return f"<div class='passes'><nav class='pass-tabs' aria-label='Profiling pass'>{nav}</nav>{panels}</div>"
 
 
 def render_time(profile: dict, python: dict | None, links: dict) -> str:
@@ -1401,12 +1440,14 @@ def render_time(profile: dict, python: dict | None, links: dict) -> str:
     )
 
 
-def render_time_fragment(profile: dict, python: dict | None, links: dict) -> dict:
+def render_time_fragment(
+    profile: dict, python: dict | None, links: dict, gpu_versions: list[tuple[dict, dict]] | None = None
+) -> dict:
     """The time report for a host page, like render_fragment: {title, css, body}."""
     return {
         "title": time_title_of(profile),
         "css": SITE_TOKENS + RULES + TIME_RULES,
-        "body": render_time_body(profile, python, links),
+        "body": render_time_body(profile, python, links, gpu_versions),
     }
 
 
