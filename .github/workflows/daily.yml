@@ -23,8 +23,8 @@ on:
         description: "transformers commit to benchmark (empty: latest main)"
         default: ""
       memory_args:
-        description: "Extra tperf.memory.profile options for the memory profiles, e.g. --no-native"
-        default: ""
+        description: "tperf.memory.profile options for the memory profiles"
+        default: --cuda-before-memray
 
 permissions:
   contents: read
@@ -48,7 +48,8 @@ jobs:
       NCORES: "8"
       LABEL_PREFIX: ${{ inputs.label_prefix || 'daily' }}
       MAIN_SHA: ${{ inputs.main_sha }}
-      MEMORY_PROFILE_ARGS: ${{ inputs.memory_args }}
+      # CUDA and cuBLAS do not initialize under memray in this container: start them before the host pass's tracker
+      MEMORY_PROFILE_ARGS: ${{ github.event_name == 'schedule' && '--cuda-before-memray' || inputs.memory_args }}
       TPERF_INSTANCE_TYPE: g5.8xlarge
       # git inside the bench container (uid 1000) on the checkout (uid 1001)
       GIT_CONFIG_COUNT: "1"
@@ -125,7 +126,7 @@ jobs:
         run: |
           # The daily names each failed stage's log ("see /opt/bench/daily/results/..."): print their ends here, the
           # artifact is slow to fetch
-          grep -o "see /opt/bench/daily/results/[^ ]*" "$RUNNER_TEMP/daily.log" 2>/dev/null | sort -u | while read -r _ path; do
+          { grep -o "see /opt/bench/daily/results/[^ ]*" "$RUNNER_TEMP/daily.log" 2>/dev/null || true; } | sort -u | while read -r _ path; do
             f="results/${path#/opt/bench/daily/results/}"
             [ -f "$f" ] || continue
             echo "::group::$f"
