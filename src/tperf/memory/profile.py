@@ -93,8 +93,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument(
         "--cuda-before-memray",
         action="store_true",
-        help="start CUDA before the host pass's memray tracker (its startup allocations are then not tracked): in a "
-        "bench runner's container, CUDA fails to initialize under memray",
+        help="start CUDA and cuBLAS before the host pass's memray tracker (their startup allocations are then not "
+        "tracked): in a bench runner's container, neither initializes under memray",
     )
     p.add_argument("--no-python", action="store_true", help="skip the python pass (py-spy)")
     p.add_argument(
@@ -300,6 +300,10 @@ def record(a: argparse.Namespace) -> None:
         host_bin.unlink(missing_ok=True)
         if cuda and a.cuda_before_memray:
             torch.cuda.init()
+            for dtype in (torch.float32, torch.bfloat16):  # cuBLAS (and cuBLASLt) handles are created on first use
+                x = torch.ones(16, 16, device="cuda", dtype=dtype)
+                (x @ x).sum().item()
+            del x
             torch.cuda.synchronize()
         tracker = memray.Tracker(host_bin, native_traces=not a.no_native, file_format=file_format)
         tracker.__enter__()
