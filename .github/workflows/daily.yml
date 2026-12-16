@@ -116,6 +116,19 @@ jobs:
           docker run --rm --privileged --user 0 --gpus all "$IMAGE" bash -c 'nvidia-smi -rgc && nvidia-smi -rmc' || true
           docker rm -f tperf-tuner >/dev/null 2>&1 || true
 
+      - name: Logs of what failed
+        if: always()
+        run: |
+          # The daily names each failed stage's log ("see /opt/bench/daily/results/..."): print their ends here, the
+          # artifact is slow to fetch
+          grep -o "see /opt/bench/daily/results/[^ ]*" "$RUNNER_TEMP/daily.log" 2>/dev/null | sort -u | while read -r _ path; do
+            f="results/${path#/opt/bench/daily/results/}"
+            [ -f "$f" ] || continue
+            echo "::group::$f"
+            tail -60 "$f"
+            echo "::endgroup::"
+          done
+
       - name: Summary
         if: always()
         run: |
