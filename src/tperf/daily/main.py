@@ -562,7 +562,7 @@ for m in {{s['model'] for s in scenarios if s.get('stage', 'processor') != 'proc
         tune_host()
         with open(d / "run.log", "w") as logf:
             rc = subprocess.run(
-                argv("numactl", f"--physcpubind={cpus}", "--membind=0",
+                argv(*pin(cpus, 0),
                  *module("rustlib.run"), RUNS, f"{LABEL_PREFIX}-rustlib", "--scenarios", scen, "--out", d),
                 cwd="/tmp", env=env, stdout=logf, stderr=subprocess.STDOUT,
             ).returncode  # fmt: skip
