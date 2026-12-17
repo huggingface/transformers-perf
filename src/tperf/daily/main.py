@@ -485,7 +485,7 @@ class Daily:
                    CUDA_VISIBLE_DEVICES="0")  # fmt: skip
         with open(self.out / "processors" / "profile.log", "w") as logf:
             rc = subprocess.run(
-                argv("numactl", f"--physcpubind={cpus_for(0)}", "--membind=0", *module("processors.profile"),
+                argv(*pin(cpus_for(0), 0), *module("processors.profile"),
                  "--scenarios", D / "scenarios/processors.jsonl", "--out", d, "--threads", NCORES,
                  "--commit", self.sha),
                 cwd="/tmp", env=env, stdout=logf, stderr=subprocess.STDOUT,
