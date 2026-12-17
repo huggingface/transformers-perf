@@ -17,10 +17,11 @@ the node's cores), published with label daily-<suite> like the GPU suites.
 Then the "processors" suite: tperf.processors.bench on scenarios/processors.jsonl, RUNS times, pinned to NCORES cores of
 node 0 and GPU 0 (free once the GPU suites are done), published to processors/ with label daily-processors.
 Then, once nothing timed runs any more, one memory profile per GPU suite (tperf.memory.profile: the suite's model,
-shapes and first scenario, every allocation recorded), then one time profile per serve suite (its conversation again
-with py-spy on the server, tperf.serve.bench --profile -> tperf.serve.report), published to memory/<month>/<group>/ in
-the dataset and linked from the dashboard's daily points. MEMORY_PROFILE=0 skips them; a failed profile is logged and
-fails nothing.
+shapes and first scenario, every allocation recorded), then one per serve suite (its conversation again, three times:
+py-spy, the CUDA allocator's history and memray on the server, tperf.serve.bench --profile / --record ->
+tperf.serve.report) and one of the processors suite (tperf.processors.profile), published to memory/<month>/<group>/
+in the dataset and linked from the dashboard's daily points. MEMORY_PROFILE=0 skips them; a failed profile is logged
+and fails nothing.
 After each memory profile, GPU_CAPTURES: GPU activity captures of the suite's scenario in other configurations
 (compiled ones record the Kernel Hub callers), published as <group>-gpu-<attn>-<mode>; the dashboard shows them in the
 profile's time report as versions of its GPU activity. GPU_CAPTURES= skips them.
@@ -431,8 +432,9 @@ class Daily:
                 log(f"warning: publishing the memory profile of {s} failed")
 
     def run_serve_profiles(self, suites: list[str]) -> None:
-        """One py-spy time profile per serve suite (its conversation again, with tperf.serve.bench --profile on the
-        server, as a tperf.serve.report), one after the other on the suite's GPU, then published. Informative only."""
+        """One profile per serve suite, one after the other on the suite's GPU, then published. Informative only: its
+        conversation three more times, one recorder each (py-spy on the server, its CUDA allocator's history, memray:
+        tperf.serve.bench --profile / --record gpu / --record host), as one report (tperf.serve.report)."""
         scen = D / "scenarios/serve-multiturn.jsonl"
         names = [json.loads(line).get("name") for line in scen.read_text().splitlines() if line.startswith("{")]
         for s in suites:
@@ -448,21 +450,52 @@ class Daily:
             )  # fmt: skip
             with open(self.out / s / "profile.log", "w") as logf:
                 io = dict(cwd="/tmp", env=env, stdout=logf, stderr=subprocess.STDOUT)
-                rc = subprocess.run(
-                    argv(*pin(cpus_for(node), node),
-                     *module("serve.bench"), "--model-id", model, "--out", d / "serve", "--python", PY,
-                     "--commit", self.sha, "--config-file", scen, "--scenario-index", names.index(name),
-                     "--profile"),
-                    **io,
-                ).returncode  # fmt: skip
-                if not rc:
-                    rc = subprocess.run(argv(*module("serve.report"), d / "serve", d), **io).returncode
+                passes = {}
+                for name_, flag in (
+                    ("serve", ["--profile"]),
+                    ("gpu", ["--record", "gpu"]),
+                    ("host", ["--record", "host"]),
+                ):
+                    pass_rc = subprocess.run(
+                        argv(*pin(cpus_for(node), node),
+                         *module("serve.bench"), "--model-id", model, "--out", d / name_, "--python", PY,
+                         "--commit", self.sha, "--config-file", scen, "--scenario-index", names.index(name), *flag),
+                        **io,
+                    ).returncode  # fmt: skip
+                    if pass_rc:
+                        log(f"warning: serve profile of {s}: the {name_} pass failed, see {self.out}/{s}/profile.log")
+                    passes[name_] = not pass_rc
+                rc = 1
+                if passes["serve"]:  # the time report is the base the recordings join
+                    extra = [x for k in ("gpu", "host") if passes[k] for x in (f"--{k}", d / k)]
+                    rc = subprocess.run(argv(*module("serve.report"), d / "serve", d, *extra), **io).returncode
             if rc or not (d / "report.html").exists():
                 log(f"warning: serve profile of {s} failed, see {self.out}/{s}/profile.log")
                 continue
             group = f"{self.stamp}-{LABEL_PREFIX}-{s}"
             if not last_line([*module("memory.publish"), d, "--repo", PUBLISH_REPO, "--group", group], f"{s}: "):
                 log(f"warning: publishing the serve profile of {s} failed")
+
+    def run_processors_profile(self) -> None:
+        """Memory and time profile of the processors suite (tperf.processors.profile), on its cores and GPU 0, then
+        published like the GPU suites' profiles. Informative only."""
+        d = self.out / "processors" / "profile"
+        d.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ, PYTHONPATH=f"{SRC}:{self.w}/src:{PROC_PYTHONPATH_EXTRA}", OMP_NUM_THREADS=str(NCORES),
+                   CUDA_VISIBLE_DEVICES="0")  # fmt: skip
+        with open(self.out / "processors" / "profile.log", "w") as logf:
+            rc = subprocess.run(
+                argv("numactl", f"--physcpubind={cpus_for(0)}", "--membind=0", *module("processors.profile"),
+                 "--scenarios", D / "scenarios/processors.jsonl", "--out", d, "--threads", NCORES,
+                 "--commit", self.sha),
+                cwd="/tmp", env=env, stdout=logf, stderr=subprocess.STDOUT,
+            ).returncode  # fmt: skip
+        if rc or not (d / "report.html").exists():
+            log(f"warning: processors profile failed, see {self.out}/processors/profile.log")
+            return
+        group = f"{self.stamp}-{LABEL_PREFIX}-processors"
+        if not last_line([*module("memory.publish"), d, "--repo", PUBLISH_REPO, "--group", group], "processors: "):
+            log("warning: publishing the processors profile failed")
 
     def run_serve(self, s: str) -> bool:
         """All runs of one serve suite (tperf.serve.bench on the worktree of main), then publish them."""
@@ -606,7 +639,8 @@ for m in {{s['model'] for s in scenarios if s.get('stage', 'processor') != 'proc
             + (RUNS if "processors" in suites else 0)
             + (1 if "rustlib" in suites else 0)
         )
-        stages += 1 + (1 if MEMORY_PROFILE and (gpu_suites or serve_suites) else 0)  # publishing, profiles
+        profiled = gpu_suites or serve_suites or "processors" in suites
+        stages += 1 + (1 if MEMORY_PROFILE and profiled else 0)  # publishing, profiles
         print(f"stages {stages}", flush=True)
         ok = self.run_gpu_suites(gpu_suites) if gpu_suites else True
         for s in serve_suites:
@@ -626,12 +660,14 @@ for m in {{s['model'] for s in scenarios if s.get('stage', 'processor') != 'proc
                 log(f"error: publishing {s} failed")
                 ok = published = False
         self.stage("publish to the dataset", published)
-        if MEMORY_PROFILE and (gpu_suites or serve_suites):
+        if MEMORY_PROFILE and profiled:
             log("memory profiles")
             if gpu_suites:
                 self.run_memory_profiles(gpu_suites)
-            # After the GPU suites' profiles: a serve suite can share their GPU
+            # After the GPU suites' profiles: a serve suite can share their GPU, processors use GPU 0
             self.run_serve_profiles(serve_suites)
+            if "processors" in suites:
+                self.run_processors_profile()
             self.stage("memory profiles", True)
         if DASHBOARD_SPACE:
             dash = [*module("dashboard.build"), "--dataset", PUBLISH_REPO,

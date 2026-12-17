@@ -1,11 +1,13 @@
 """A profiled `transformers serve` run as a time report.
 
-    python -m tperf.serve.report <serve out dir> <profile dir>
+    python -m tperf.serve.report <serve out dir> <profile dir> [--gpu <dir>] [--host <dir>]
 
 Reads results.json and server.folded of `tperf.serve.bench --profile` and writes a profile directory that
 tperf.memory.report and tperf.memory.publish read: profile.json (the run's model, commit and scenario, kind "serve"),
 python_summary.json (the server's time per thread, by area of code and function), python.folded, then report.html
-and time.html. A serve run has no memory pass: its memory report only points at the time report.
+and time.html. With --gpu and --host, the out dirs of `tperf.serve.bench --record gpu` and `--record host` runs of the
+same conversation: their recordings (gpu_summary.json, gpu_snapshot.pickle.gz, host.memray.bin) go in too, and
+report.html is the server's memory report. Without either, it only points at the time report.
 """
 
 import argparse
@@ -14,7 +16,10 @@ import shutil
 from pathlib import Path
 
 
-def convert(serve_dir: Path, profile_dir: Path) -> Path:
+RECORDINGS = {"gpu": ("gpu_summary.json", "gpu_snapshot.pickle.gz"), "host": ("host.memray.bin",)}
+
+
+def convert(serve_dir: Path, profile_dir: Path, gpu_dir: Path | None = None, host_dir: Path | None = None) -> Path:
     serve_dir, profile_dir = Path(serve_dir), Path(profile_dir)
     results = json.loads((serve_dir / "results.json").read_text())
     summary = results.get("profile")
@@ -43,6 +48,10 @@ def convert(serve_dir: Path, profile_dir: Path) -> Path:
     (profile_dir / "python_summary.json").write_text(json.dumps(summary))
     if (serve_dir / "server.folded").exists():
         shutil.copyfile(serve_dir / "server.folded", profile_dir / "python.folded")
+    for kind, directory in (("gpu", gpu_dir), ("host", host_dir)):
+        for name in RECORDINGS[kind] if directory else ():
+            if (Path(directory) / name).exists():
+                shutil.copyfile(Path(directory) / name, profile_dir / name)
 
     from tperf.memory.report import build
 
@@ -53,8 +62,10 @@ def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("serve_dir", type=Path)
     p.add_argument("profile_dir", type=Path)
+    p.add_argument("--gpu", type=Path, help="out dir of a `tperf.serve.bench --record gpu` run")
+    p.add_argument("--host", type=Path, help="out dir of a `tperf.serve.bench --record host` run")
     a = p.parse_args(argv)
-    print(convert(a.serve_dir, a.profile_dir))
+    print(convert(a.serve_dir, a.profile_dir, a.gpu, a.host))
 
 
 if __name__ == "__main__":

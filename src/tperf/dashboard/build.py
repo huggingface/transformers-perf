@@ -401,6 +401,7 @@ def processor_series(rows: list[dict]) -> list[dict]:
                 "date": min(r["started_at"] or "" for r in g),
                 "commit": g[0]["commit_id"] or "",
                 "subject": g[0].get("commit_subject") or "",
+                "group": gid,  # the day's processors profile, if any (tperf.processors.profile)
                 "runs": len(g),
                 "failed": len(g) - len(ok),
                 "values": {},
@@ -627,10 +628,10 @@ def build(
         "metrics": {k: {"label": v[1], "unit": v[2], "higher_is_better": v[3]} for k, v in METRICS.items()},
     }
     series = main_series(rows)
-    memory = link_memory_reports(series, reports or {})
+    procs = processor_series(list(proc_rows))
+    memory = link_memory_reports([*series, *procs], reports or {})
     if reports:
         link_time_reports(series, time_reports(dataset))
-    procs = processor_series(list(proc_rows))
     rusts = rustlib_series(list(rust_rows))
     abs_ = ab_results(rows)
     memory += link_ab_profiles(abs_, reports or {})

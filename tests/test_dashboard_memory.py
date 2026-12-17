@@ -60,3 +60,16 @@ def test_ab_skips_non_positive_memory_values():
     metrics = {m["name"]: m for m in analyze(rows)["scenarios"][0]["metrics"]}
     assert metrics["weights"]["verdict"] == "REGRESSION"
     assert "gpu ws" not in metrics  # zero: no ratio
+
+
+def test_processors_points_link_the_days_profile():
+    def proc(day: str, group: str, name: str) -> dict:
+        return {"label": "daily-processors", "source": "main", "name": name, "group_id": group,
+                "started_at": f"{day}T03:30:00+00:00", "success": True, "median_ms": 5.0, "commit_id": "c" * 40,
+                "inputs": "images-mixed", "batch": 8, "model": "m", "stage": "processor"}  # fmt: skip
+
+    procs = [proc("2026-11-24", "p24", n) for n in ("a", "b")] + [proc("2026-11-23", "p23", "a")]
+    pages = build([row("2026-11-24", "g24")], procs, {"p24": "memory/2026-11/p24"})
+    assert pages["_memory"] == {"p24": "memory/2026-11/p24"}
+    linked = [p for s in pages["main.html"]["series"] for p in s["points"] if p.get("memory")]
+    assert len(linked) == 2 and all(p["memory"] == "memory/p24/report.html" for p in linked)  # both scenarios

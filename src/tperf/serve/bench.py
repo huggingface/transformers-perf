@@ -26,6 +26,9 @@ and streaming, the generation thread) by area of code and function. py-spy runs 
 so the latencies stay meaningful, but compare profiled runs with profiled runs. Attaching needs ptrace rights: the
 server is started through tperf.serve.entry, which allows any process of the same user to trace it (Linux
 PR_SET_PTRACER; root is needed only where kernel.yama.ptrace_scope is 2 or more).
+
+--record gpu|host runs the whole server under one memory recorder (tperf.memory.record: the CUDA allocator's history,
+or memray), written to --out as the server stops; tperf.serve.report turns those runs into a memory report.
 """
 
 import argparse
@@ -80,8 +83,11 @@ def free_port() -> int:
 class Server:
     """`transformers serve <model>` in its own process group, started through tperf.serve.entry."""
 
-    def __init__(self, python: str, model_id: str, port: int, args: list[str], log_path: Path):
+    def __init__(self, python: str, model_id: str, port: int, args: list[str], log_path: Path,
+                 env: dict[str, str] | None = None, stop_timeout: float = 30):  # fmt: skip
         self.port = port
+        self.env = env or {}
+        self.stop_timeout = stop_timeout
         self.command = [python, "-m", "tperf.serve.entry", "serve", model_id, "--host", "127.0.0.1",
                         "--port", str(port), *args]  # fmt: skip
         self.log_path = log_path
@@ -92,7 +98,7 @@ class Server:
         # No hub kernels, like the harness's unkernelized scenarios: since huggingface/transformers#47773 the server
         # loads with kernels on by default, and offline it fails on the first kernel not already in the cache.
         env = {**os.environ, "HF_HUB_OFFLINE": os.environ.get("HF_HUB_OFFLINE", "1"),
-               "USE_HUB_KERNELS": os.environ.get("USE_HUB_KERNELS", "0")}  # fmt: skip
+               "USE_HUB_KERNELS": os.environ.get("USE_HUB_KERNELS", "0"), **self.env}  # fmt: skip
         self.log = open(self.log_path, "w")  # noqa: SIM115 (closed in stop)
         t0 = time.perf_counter()
         self.proc = subprocess.Popen(self.command, stdout=self.log, stderr=subprocess.STDOUT, env=env,
@@ -136,7 +142,7 @@ class Server:
         if self.proc and self.proc.poll() is None:
             os.killpg(self.proc.pid, signal.SIGINT)
             try:
-                self.proc.wait(timeout=30)
+                self.proc.wait(timeout=self.stop_timeout)
             except subprocess.TimeoutExpired:
                 os.killpg(self.proc.pid, signal.SIGKILL)
                 self.proc.wait()
@@ -333,8 +339,13 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--profile-rate", type=int, default=100, help="py-spy samples per second (default 100)")
     p.add_argument("--profile-native", action="store_true", help="py-spy with native (C/C++) frames: py-spy then pauses the server at every sample, so the latencies "
                    "of a native-profiled run are not comparable")  # fmt: skip
+    p.add_argument("--record", choices=["gpu", "host"], default=None,
+                   help="the server's whole life under one memory recorder (tperf.memory.record), files in --out: "
+                   "slows it down, the latencies of such a run mean nothing")  # fmt: skip
     p.add_argument("--commit", default=None, help="transformers commit, for the record")
     a = p.parse_args(argv)
+    if a.record and a.profile:
+        p.error("--record and --profile are separate runs: one recorder per run")
     if a.config_file:  # the scenario's fields are defaults: explicit arguments win
         lines = [ln for ln in a.config_file.read_text().splitlines() if ln.strip().startswith("{")]
         scenario = json.loads(lines[a.scenario_index])
@@ -358,7 +369,10 @@ def main(argv: list[str] | None = None) -> None:
     a.out.mkdir(parents=True, exist_ok=True)
     port = a.port or free_port()
     server_args = shlex.split(a.server_args) if isinstance(a.server_args, str) else list(a.server_args)
-    server = Server(a.python, a.model_id, port, server_args, a.out / "server.log")
+    record_env = {"TPERF_RECORD": a.record, "TPERF_RECORD_DIR": str(a.out.resolve())} if a.record else {}
+    # Writing the recorder's files happens as the server stops: give it the time
+    server = Server(a.python, a.model_id, port, server_args, a.out / "server.log", env=record_env,
+                    stop_timeout=900 if a.record else 30)  # fmt: skip
     results: dict = {
         "model_id": a.model_id,
         "commit": a.commit,
