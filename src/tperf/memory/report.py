@@ -1017,6 +1017,8 @@ def python_section(python: dict | None, links: dict, *, heading: bool = True) ->
         method += " Native calls are attributed to the calling Python line."
     if python.get("serve"):
         method += " All threads share the measured conversation window and streamed token count, including prefill."
+    elif python.get("processors"):
+        method += " One group: the whole benchmark, every scenario, warm-up and timed calls alike."
     parts.append(f"<details class='time-method'><summary>How to read these timings</summary><p>{method}</p></details>")
     return "".join(parts)
 
@@ -1161,12 +1163,29 @@ def render_kernels(kernels: dict) -> str:
     )
 
 
+# Profiles of whole programs (tperf.serve.report, tperf.processors.report): no phases, no single model's tensors
+WHOLE_PROGRAM = ("serve", "processors")
+# The files of a memory recording, raw or summarized (tperf.memory.record, build)
+RECORDINGS = ("gpu_summary.json", "gpu_snapshot.pickle", "host.memray.bin", "host_summary.json")
+
+
+def subject_of(profile: dict) -> str:
+    if profile.get("kind") == "processors":
+        return "multimodal processors"
+    return str(profile.get("model_id", "?"))
+
+
 def title_of(profile: dict) -> str:
-    return f"Memory profile: {profile.get('model_id', '?')}"
+    return f"Memory profile: {subject_of(profile)}"
 
 
 def time_title_of(profile: dict) -> str:
-    return f"Time profile: {profile.get('model_id', '?')}"
+    return f"Time profile: {subject_of(profile)}"
+
+
+def has_memory(profile: dict, gpu: dict | None, host: dict | None) -> bool:
+    """Whether a profile has a memory report: a whole-program profile has one only with a GPU or host recording."""
+    return profile.get("kind") not in WHOLE_PROGRAM or gpu is not None or host is not None
 
 
 def meta_line(profile: dict) -> str:
@@ -1177,6 +1196,10 @@ def meta_line(profile: dict) -> str:
                     f"{sv.get('turns')} turns · replies of {sv.get('max_tokens')} tokens · concurrency "
                     f"{sv.get('concurrency')} · server args: {sv.get('server_args') or 'none'}")  # fmt: skip
         return (f"<p class='meta'>{esc(scenario)}<br>transformers "
+                f"<code>{esc(str(profile.get('commit_id', '?'))[:12])}</code></p>")  # fmt: skip
+    if profile.get("kind") == "processors":  # tperf.processors.report
+        n = len(profile.get("scenarios") or [])
+        return (f"<p class='meta'>tperf.processors.bench · {n} scenario(s), every stage<br>transformers "
                 f"<code>{esc(str(profile.get('commit_id', '?'))[:12])}</code></p>")  # fmt: skip
     cfg = profile.get("config") or {}
     v = profile.get("versions") or {}
@@ -1206,16 +1229,24 @@ def render_body(profile: dict, gpu: dict | None, host: dict | None, links: dict,
     if links.get("time"):
         parts.append(f"<p>Where the time went: <a href='{esc(links['time'])}'>time report</a> (py-spy).</p>")
         python = None
-    if profile.get("kind") == "serve":
-        parts.append("<p class='muted'>A <code>transformers serve</code> run has no memory pass: only its time is "
-                     "profiled.</p></div>")  # fmt: skip
+    whole = profile.get("kind") in WHOLE_PROGRAM
+    if not has_memory(profile, gpu, host):
+        parts.append("<p class='muted'>This run has no memory pass: only its time is profiled.</p></div>")
         return "".join(parts)
     if profile.get("error"):
         parts.append(f"<div class='error'>The scenario failed: <code>{esc(profile['error'])}</code>. "
                      "Everything below was recorded up to the failure.</div>")  # fmt: skip
 
     last = marks[-1] if marks else {}
-    tiles = [
+    if whole:
+        reserved_peak = max(gpu["reserved"]) if gpu and gpu.get("reserved") else None
+        tiles = [
+            tile("GPU peak allocated", fmt_bytes(gpu["peak_bytes"]) if gpu else "–", "the whole process"),
+            tile("GPU peak reserved", fmt_bytes(reserved_peak) if reserved_peak is not None else "–",
+                 "the caching allocator's high-water mark"),
+            tile("Host peak", fmt_bytes(host["peak_bytes"]) if host else "–", "memray's high-water mark"),
+        ]  # fmt: skip
+    tiles = tiles if whole else [
         tile("Model tensors", fmt_mb(weights.get("weights_mb")), load.get("weights_dtypes", "")),
         tile("GPU peak allocated", fmt_bytes(gpu["peak_bytes"]) if gpu else "–",
              f"{fmt_mb((gpu['peak_bytes'] / MB) - weights.get('weights_mb', 0))} above the model" if gpu else ""),
@@ -1226,7 +1257,8 @@ def render_body(profile: dict, gpu: dict | None, host: dict | None, links: dict,
         tile("Read during load", fmt_mb(load.get("load_file_read_mb")),
              f"{fmt_mb(load.get('load_disk_read_mb'))} from disk"),
     ]  # fmt: skip
-    parts.append(findings_box(profile, gpu, host, python))
+    if not whole:  # the checks read phase counters and the model's tensors
+        parts.append(findings_box(profile, gpu, host, python))
     parts.append(f"<div class='tiles'>{''.join(tiles)}</div>")
 
     explore = []
@@ -1243,7 +1275,8 @@ def render_body(profile: dict, gpu: dict | None, host: dict | None, links: dict,
     if explore:
         parts.append(f"<div class='explore'>{''.join(explore)}</div>")
 
-    parts.append("<h2>Phases</h2>" + phase_table(marks))
+    if not whole:
+        parts.append("<h2>Phases</h2>" + phase_table(marks))
 
     # GPU
     parts.append("<h2>GPU memory</h2>")
@@ -1286,20 +1319,21 @@ def render_body(profile: dict, gpu: dict | None, host: dict | None, links: dict,
                      + sites_table(gpu["peak_sites"], gpu["peak_bytes"], refs=links["code"]))  # fmt: skip
 
     # Model tensors
-    parts.append("<h2>Model tensors</h2>")
-    if weights:
-        total = weights.get("weights_mb") or 0
-        parts.append(
-            "<div class='cols'><div class='card'><h3 style='margin-top:0'>By dtype</h3>"
-            + bars({k: v for k, v in (weights.get("by_dtype_mb") or {}).items()}, total, unit_bytes=False)
-            + "<h3>By device</h3>" + bars(weights.get("by_device_mb") or {}, total, unit_bytes=False)
-            + f"<p class='note'>Parameters {esc(fmt_mb(weights.get('parameters_mb')))}, buffers "
-            f"{esc(fmt_mb(weights.get('buffers_mb')))}; tied tensors counted once.</p></div>"
-            "<div class='card'><h3 style='margin-top:0'>Largest modules (layers merged)</h3>"
-            + bars(weights.get("top_modules_mb") or {}, total, unit_bytes=False) + "</div></div>"
-        )  # fmt: skip
-    else:
-        parts.append("<p class='muted'>The model was not loaded.</p>")
+    if not whole:
+        parts.append("<h2>Model tensors</h2>")
+        if weights:
+            total = weights.get("weights_mb") or 0
+            parts.append(
+                "<div class='cols'><div class='card'><h3 style='margin-top:0'>By dtype</h3>"
+                + bars({k: v for k, v in (weights.get("by_dtype_mb") or {}).items()}, total, unit_bytes=False)
+                + "<h3>By device</h3>" + bars(weights.get("by_device_mb") or {}, total, unit_bytes=False)
+                + f"<p class='note'>Parameters {esc(fmt_mb(weights.get('parameters_mb')))}, buffers "
+                f"{esc(fmt_mb(weights.get('buffers_mb')))}; tied tensors counted once.</p></div>"
+                "<div class='card'><h3 style='margin-top:0'>Largest modules (layers merged)</h3>"
+                + bars(weights.get("top_modules_mb") or {}, total, unit_bytes=False) + "</div></div>"
+            )  # fmt: skip
+        else:
+            parts.append("<p class='muted'>The model was not loaded.</p>")
 
     # Host
     parts.append("<h2>Host memory</h2>")
@@ -1480,7 +1514,9 @@ def load_python_summary(profile_dir: Path) -> dict | None:
 
 
 def time_report_page(profile_dir: Path, profile: dict, python: dict | None, public_files: dict | None = None) -> str:
-    links = {} if profile.get("kind") == "serve" else {"memory": "report.html"}
+    # A whole-program profile (serve, processors) has a memory report only with a GPU or host recording
+    recorded = any((profile_dir / n).is_file() for n in RECORDINGS)
+    links = {"memory": "report.html"} if profile.get("kind") not in WHOLE_PROGRAM or recorded else {}
     if (profile_dir / "python.folded").is_file():
         links["python_stacks"] = "python.folded"
     if (profile_dir / firefox_profile.FILENAME).is_file():

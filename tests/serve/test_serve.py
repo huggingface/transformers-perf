@@ -237,3 +237,37 @@ def test_profiled_serve_run_becomes_a_time_report(tmp_path):
     assert "report.html" not in time and "Checked: ." not in time  # no memory pass, no empty checks box
     memory = (tmp_path / "profile" / "report.html").read_text()
     assert "time.html" in memory and "no memory pass" in memory
+
+
+def test_recorded_serve_runs_join_the_report(tmp_path):
+    """--record gpu/host runs of the same conversation make report.html the server's memory report."""
+    from tests.memory.test_report import ACT, LOAD, MB, ev, snapshot
+    from tperf.memory.profile import MARKER_FUNCTION, MARKER_UNIT
+    from tperf.memory.report import gpu_summary
+    from tperf.serve.report import convert
+
+    serve, gpu = tmp_path / "serve", tmp_path / "gpu"
+    serve.mkdir()
+    gpu.mkdir()
+    profile = {"wall_s": 10.0, "native": False, "groups": [
+        {"name": "MainThread: run", "samples": 100, "seconds": 1.0, "by_area": {}, "self": [], "inclusive": []}]}  # fmt: skip
+    results = {"model_id": "m", "commit": "abc123", "scenario": "chat", "error": None, "profile": profile,
+               "args": {"profile_rate": 100}, "turns": []}  # fmt: skip
+    (serve / "results.json").write_text(json.dumps(results))
+    events = [ev("alloc", 0x1000, 100 * MB, LOAD), ev("alloc", 0x1000 + 100 * MB, 30 * MB, ACT)]
+    snap = snapshot(events, [(0x1000, 100 * MB, LOAD), (0x1000 + 100 * MB, 30 * MB, ACT)])
+    (gpu / "gpu_summary.json").write_text(json.dumps(gpu_summary(snap, MARKER_FUNCTION, MARKER_UNIT)))
+    convert(serve, tmp_path / "profile", gpu_dir=gpu, host_dir=tmp_path / "missing")
+    memory = (tmp_path / "profile" / "report.html").read_text()
+    assert "no memory pass" not in memory and "GPU peak allocated" in memory
+    assert "modeling_llama.py:210 forward" in memory
+    assert "Model tensors" not in memory and "<h2>Phases</h2>" not in memory  # a whole server: neither
+    assert "report.html" in (tmp_path / "profile" / "time.html").read_text()  # the time report links back
+
+
+def test_record_and_profile_are_separate_runs(tmp_path, capsys):
+    from tperf.serve.bench import parse_args
+
+    assert parse_args(["--model-id", "m", "--out", str(tmp_path), "--record", "host"]).record == "host"
+    with pytest.raises(SystemExit):
+        parse_args(["--model-id", "m", "--out", str(tmp_path), "--record", "gpu", "--profile"])
