@@ -20,15 +20,17 @@ Per turn: prompt and completion tokens (the server's own usage), time to first t
 ((tokens - 1) / time from first to last token), the gaps between streamed chunks (p50, p99, max: stalls), and the
 server's resident memory. Written to results.json; `tperf serve summarize <dir> [<dir>]` prints and compares them.
 
---profile attaches py-spy (tperf.common.pystacks) to the server for the measured conversations only, so loading and
-warm-up stay out of it -> server.folded, and in results.json the time per server thread (the event loop serving HTTP
-and streaming, the generation thread) by area of code and function. py-spy runs outside the server and takes no GIL,
+--profile attaches py-spy (tperf.common.pystacks) to the server and the processes it spawned (the model's, since
+huggingface/transformers#50927) for the measured conversations only, so loading and warm-up stay out of it ->
+server.folded, and in results.json the time per thread (the event loop serving HTTP and streaming, the model's
+process and its generation thread) by area of code and function. py-spy runs outside the server and takes no GIL,
 so the latencies stay meaningful, but compare profiled runs with profiled runs. Attaching needs ptrace rights: the
-server is started through tperf.serve.entry, which allows any process of the same user to trace it (Linux
-PR_SET_PTRACER; root is needed only where kernel.yama.ptrace_scope is 2 or more).
+server is started through tperf.serve.entry, which allows any process of the same user to trace it and the processes
+it spawns (Linux PR_SET_PTRACER; root is needed only where kernel.yama.ptrace_scope is 2 or more).
 
---record gpu|host runs the whole server under one memory recorder (tperf.memory.record: the CUDA allocator's history,
-or memray), written to --out as the server stops; tperf.serve.report turns those runs into a memory report.
+--record gpu|host runs the model's process under one memory recorder from its start (tperf.memory.record: the CUDA
+allocator's history, or memray), written to --out once the conversations are done, before the server stops
+(results.json: "recording"); tperf.serve.report turns those runs into a memory report.
 """
 
 import argparse
@@ -45,6 +47,8 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+from tperf.memory import record
 
 
 # Words for the synthetic user messages: ordinary English, about 1.3 tokens each with common tokenizers
@@ -340,7 +344,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--profile-native", action="store_true", help="py-spy with native (C/C++) frames: py-spy then pauses the server at every sample, so the latencies "
                    "of a native-profiled run are not comparable")  # fmt: skip
     p.add_argument("--record", choices=["gpu", "host"], default=None,
-                   help="the server's whole life under one memory recorder (tperf.memory.record), files in --out: "
+                   help="the model's process under one memory recorder (tperf.memory.record), files in --out: "
                    "slows it down, the latencies of such a run mean nothing")  # fmt: skip
     p.add_argument("--commit", default=None, help="transformers commit, for the record")
     a = p.parse_args(argv)
@@ -369,10 +373,9 @@ def main(argv: list[str] | None = None) -> None:
     a.out.mkdir(parents=True, exist_ok=True)
     port = a.port or free_port()
     server_args = shlex.split(a.server_args) if isinstance(a.server_args, str) else list(a.server_args)
-    record_env = {"TPERF_RECORD": a.record, "TPERF_RECORD_DIR": str(a.out.resolve())} if a.record else {}
-    # Writing the recorder's files happens as the server stops: give it the time
-    server = Server(a.python, a.model_id, port, server_args, a.out / "server.log", env=record_env,
-                    stop_timeout=900 if a.record else 30)  # fmt: skip
+    record_env = {record.ENV_RECORD: a.record, record.ENV_DIR: str(a.out.resolve())} if a.record else {}
+    (a.out / record.STARTED).unlink(missing_ok=True)  # a previous run's
+    server = Server(a.python, a.model_id, port, server_args, a.out / "server.log", env=record_env)
     results: dict = {
         "model_id": a.model_id,
         "commit": a.commit,
@@ -408,6 +411,11 @@ def main(argv: list[str] | None = None) -> None:
     finally:
         if profiler is not None:
             stop_profiler(a, profiler, None)
+        if a.record and server.proc is not None:
+            # The model's process writes nothing as the server stops (it leaves through os._exit): ask it first
+            results["recording"] = record.finish_watched(a.out, timeout=900, alive=lambda: server.proc.poll() is None)
+            if results["recording"].get("error"):
+                print(f"recording: {results['recording']['error']}", file=sys.stderr)
         server.stop()
     results["turns"] = rows
     results["by_turn"] = by_turn(rows)
@@ -428,7 +436,7 @@ def start_profiler(a: argparse.Namespace, server: Server) -> subprocess.Popen:
     folded = a.out / "server.folded"
     folded.unlink(missing_ok=True)
     command = pystacks.record_command(folded, rate=a.profile_rate, pid=server.proc.pid, threads=True,
-                                      native=a.profile_native, pyspy=pyspy)  # fmt: skip
+                                      subprocesses=True, native=a.profile_native, pyspy=pyspy)  # fmt: skip
     proc = subprocess.Popen(command, stdout=open(a.out / "py-spy.log", "w"), stderr=subprocess.STDOUT)  # noqa: SIM115
     time.sleep(1.0)  # attached before the first measured request
     if proc.poll() is not None:

@@ -265,6 +265,25 @@ def test_recorded_serve_runs_join_the_report(tmp_path):
     assert "report.html" in (tmp_path / "profile" / "time.html").read_text()  # the time report links back
 
 
+def test_failed_recording_is_left_out(tmp_path):
+    """A --record run whose model process never wrote (it exited first) is not shown as one that allocated nothing."""
+    from tperf.serve.report import convert
+
+    serve, gpu = tmp_path / "serve", tmp_path / "gpu"
+    serve.mkdir()
+    gpu.mkdir()
+    profile = {"wall_s": 10.0, "native": False, "groups": [
+        {"name": "MainThread: run", "samples": 100, "seconds": 1.0, "by_area": {}, "self": [], "inclusive": []}]}  # fmt: skip
+    (serve / "results.json").write_text(json.dumps({"model_id": "m", "commit": "abc", "scenario": "chat",
+                                                    "error": None, "profile": profile, "args": {}, "turns": []}))  # fmt: skip
+    (gpu / "results.json").write_text(json.dumps({"recording": {"error": "no process started recording"}}))
+    (gpu / "gpu_summary.json").write_text("{}")
+    convert(serve, tmp_path / "profile", gpu_dir=gpu)
+    assert not (tmp_path / "profile" / "gpu_summary.json").exists()
+    recordings = json.loads((tmp_path / "profile" / "profile.json").read_text())["recordings"]
+    assert recordings == {"gpu": {"error": "no process started recording"}}
+
+
 def test_record_and_profile_are_separate_runs(tmp_path, capsys):
     from tperf.serve.bench import parse_args
 

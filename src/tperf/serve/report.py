@@ -7,7 +7,9 @@ tperf.memory.report and tperf.memory.publish read: profile.json (the run's model
 python_summary.json (the server's time per thread, by area of code and function), python.folded, then report.html
 and time.html. With --gpu and --host, the out dirs of `tperf.serve.bench --record gpu` and `--record host` runs of the
 same conversation: their recordings (gpu_summary.json, gpu_snapshot.pickle.gz, host.memray.bin) go in too, and
-report.html is the server's memory report. Without either, it only points at the time report.
+report.html is the server's memory report. A recording whose run says it failed (results.json "recording": the model's
+process exited first, never started recording, ...) is left out, its error in profile.json "recordings", rather than
+shown as a process that allocated nothing. Without either, it only points at the time report.
 """
 
 import argparse
@@ -48,14 +50,32 @@ def convert(serve_dir: Path, profile_dir: Path, gpu_dir: Path | None = None, hos
     (profile_dir / "python_summary.json").write_text(json.dumps(summary))
     if (serve_dir / "server.folded").exists():
         shutil.copyfile(serve_dir / "server.folded", profile_dir / "python.folded")
+    recordings = {}
     for kind, directory in (("gpu", gpu_dir), ("host", host_dir)):
-        for name in RECORDINGS[kind] if directory else ():
+        if not directory:
+            continue
+        recordings[kind] = recording_of(Path(directory))
+        if recordings[kind].get("error"):
+            print(f"{kind} recording left out: {recordings[kind]['error']}")
+            continue
+        for name in RECORDINGS[kind]:
             if (Path(directory) / name).exists():
                 shutil.copyfile(Path(directory) / name, profile_dir / name)
+    if recordings:
+        profile["recordings"] = recordings
+        (profile_dir / "profile.json").write_text(json.dumps(profile))
 
     from tperf.memory.report import build
 
     return build(profile_dir)
+
+
+def recording_of(directory: Path) -> dict:
+    """What a `--record` run says of its recording (results.json "recording"); {} for a run from before it said."""
+    try:
+        return json.loads((directory / "results.json").read_text()).get("recording") or {}
+    except (OSError, ValueError):
+        return {}
 
 
 def main(argv: list[str] | None = None) -> None:
