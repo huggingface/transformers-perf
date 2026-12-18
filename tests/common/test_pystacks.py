@@ -1,3 +1,4 @@
+from tperf.common import pystacks
 from tperf.common.pystacks import area_of, parse_frame, parse_raw, record_command, summarize, thread_label
 
 
@@ -139,3 +140,12 @@ def test_record_command():
     assert "--nonblocking" not in attach
     assert "--subprocesses" not in attach
     assert "--subprocesses" in record_command("out.folded", pid=42, subprocesses=True)
+
+
+def test_printable_folded_replaces_control_characters():
+    # a real serve line (daily trial 50271748320): py-spy named a frame "\x00", and the Hub refused the commit
+    line = "thread (1168): generate;hidden_states (logits:2);\x00 ((id=%r):32767);Module._call_impl (a.py:1) 3\n"
+    clean = pystacks.printable_folded(line + "main\t(x.py:2) 1\n")
+    assert "\x00" not in clean and "\ufffd ((id=%r)" in clean
+    assert clean.endswith("main\t(x.py:2) 1\n")
+    assert [count for _, count in pystacks.parse_raw(clean)] == [3, 1]

@@ -12,7 +12,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
-from tperf.common import firefox_profile
+from tperf.common import firefox_profile, pystacks
 from tperf.memory import kernel_timeline
 
 
@@ -43,6 +43,9 @@ def main(argv: list[str] | None = None) -> None:
     artifacts: dict[str, Path | bytes] = {
         name: a.profile_dir / name for name in FILES if (a.profile_dir / name).is_file()
     }
+    if "python.folded" in artifacts:  # the Hub refuses the whole commit for a NUL in a text file
+        folded = (a.profile_dir / "python.folded").read_text(errors="replace")
+        artifacts["python.folded"] = pystacks.printable_folded(folded).encode("utf-8")
     if {"time.html", "profile.json"} <= artifacts.keys():
         public_files = {
             key: hf_hub_url(a.repo, f"{path}/{name}", repo_type="dataset")
