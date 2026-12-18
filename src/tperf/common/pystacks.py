@@ -115,6 +115,16 @@ def record_command(
     return [*args, "--pid", str(pid)] if pid is not None else [*args, "--"]
 
 
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def printable_folded(text: str) -> str:
+    """Folded stacks with every control character but tab and newline replaced by U+FFFD. py-spy sometimes reads a
+    frame name as garbage (`\\x00`, seen in the serve model process with --subprocesses), and the Hub refuses a
+    commit whose text file holds a NUL as binary."""
+    return _CONTROL.sub("\ufffd", text)
+
+
 def parse_raw(text: str) -> list[tuple[list[str], int]]:
     """Folded stacks: [(frames root first, sample count)]."""
     out = []
