@@ -100,6 +100,28 @@ def test_summarize_by_thread():
                      ("MainThread: main (transformers/cli/transformers.py)", 2.0)]  # fmt: skip
 
 
+def test_summarize_by_thread_names_processes():
+    """py-spy --subprocesses: stacks rooted in process frames, the spawned child's command line holding a `;`."""
+    api = 'process 10:"python -m tperf.serve.entry serve m"'
+    model = ('process 11:"python -c from multiprocessing.spawn import spawn_main; spawn_main(tracker_fd=5, '
+             'pipe_handle=7) --multiprocessing-fork"')  # fmt: skip
+    engine = f"run_engine ({TF}/cli/serving/model_manager.py:440)"
+    raw = "\n".join([
+        f"{api};thread (0x1): MainThread;main ({TF}/cli/transformers.py:40) 20",
+        f"{api};{model};thread (0x2): MainThread;{engine};get ({STDLIB}/multiprocessing/queues.py:100) 30",
+        f"{api};{model};thread (0x3): Thread-1 (_run);_bootstrap ({STDLIB}/threading.py:1);"
+        f"_run ({TF}/generation/continuous_batching/continuous_api.py:900) 50",
+    ])  # fmt: skip
+    samples = parse_raw(raw)
+    assert samples[1][0][:2] == [api, model]  # the split command line is one frame again
+    s = summarize(samples, rate=10, by_thread=True)
+    assert [g["name"] for g in s["groups"]] == [
+        "model process: Thread-1 (_run): _run (transformers/generation/continuous_batching/continuous_api.py)",
+        "model process: MainThread: run_engine (transformers/cli/serving/model_manager.py)",
+        "main process: MainThread: main (transformers/cli/transformers.py)",
+    ]
+
+
 def test_thread_label_skips_thread_start_frames():
     frames = [("_bootstrap", f"{STDLIB}/threading.py", 1), ("_worker", f"{STDLIB}/concurrent/futures/thread.py", 9),
               ("work", "/x/app.py", 3)]  # fmt: skip
@@ -115,3 +137,5 @@ def test_record_command():
     assert attach[-2:] == ["--pid", "42"] and "--threads" in attach and "--native" in attach
     # py-spy cannot read native stacks under --nonblocking, so native drops it
     assert "--nonblocking" not in attach
+    assert "--subprocesses" not in attach
+    assert "--subprocesses" in record_command("out.folded", pid=42, subprocesses=True)

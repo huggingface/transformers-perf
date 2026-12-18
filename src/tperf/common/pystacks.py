@@ -91,11 +91,13 @@ def record_command(
     native: bool = False,
     idle: bool = False,
     threads: bool = False,
+    subprocesses: bool = False,
     pyspy: str = "py-spy",
 ) -> list[str]:
     """`py-spy record` writing folded stacks to `output`. With `pid`, attaches to that process (needs ptrace rights:
     root, or kernel.yama.ptrace_scope=0); without, append the command to run (py-spy is then its parent, which needs
-    no extra rights on Linux)."""
+    no extra rights on Linux). `subprocesses` samples the process's children too, each stack then rooted in py-spy's
+    `process <pid>:"<command line>"` frames (see summarize)."""
     args = [pyspy, "record", "--format", "raw", "--full-filenames", "--rate", str(rate),
             "--output", str(output)]  # fmt: skip
     # --native reads native stacks, which py-spy cannot do under --nonblocking (it must pause the process to walk them);
@@ -108,6 +110,8 @@ def record_command(
         args.append("--idle")
     if threads:
         args.append("--threads")
+    if subprocesses:
+        args.append("--subprocesses")
     return [*args, "--pid", str(pid)] if pid is not None else [*args, "--"]
 
 
@@ -117,8 +121,23 @@ def parse_raw(text: str) -> list[tuple[list[str], int]]:
     for line in text.splitlines():
         stack, _, count = line.rstrip().rpartition(" ")
         if stack and count.isdigit():
-            out.append((stack.split(";"), int(count)))
+            out.append((_join_process_frames(stack.split(";")), int(count)))
     return out
+
+
+def _join_process_frames(parts: list[str]) -> list[str]:
+    """py-spy writes a process frame's command line as is, `;` included (a spawned child's is `python -c "from
+    multiprocessing.spawn import spawn_main; spawn_main(...)"`): put such a frame back together, up to its closing quote."""
+    frames: list[str] = []
+    open_quote = False
+    for part in parts:
+        if open_quote:
+            frames[-1] += ";" + part
+        else:
+            frames.append(part)
+        if frames[-1].startswith("process "):
+            open_quote = frames[-1].count('"') % 2 == 1
+    return frames
 
 
 def parse_frame(frame: str) -> tuple[str, str, int | None]:
@@ -173,6 +192,34 @@ def thread_label(frames: list[tuple[str, str, int | None]]) -> str:
     return "(unknown thread)"
 
 
+def _process_of(meta: list[str]) -> str | None:
+    """The innermost of py-spy's process frames (--subprocesses): the process the sample is from, its parents above."""
+    return next((f for f in reversed(meta) if f.startswith("process ")), None)
+
+
+def process_names(samples: list[tuple[list[str], int]]) -> dict[str, str]:
+    """A short name per process frame, when the samples come from several processes: "model process" for the one
+    that runs transformers serve's engine (EngineClient.run_engine), "main process" for the one py-spy attached to
+    (the fewest process frames above it), "process <pid>" for the others. Empty for samples of one process."""
+    depth: dict[str, int] = {}
+    model: set[str] = set()
+    for raw_frames, _ in samples:
+        chain = [f for f in raw_frames if f.startswith("process ")]
+        if not chain:
+            continue
+        depth[chain[-1]] = len(chain)
+        if any(f.startswith("run_engine (") and "/cli/serving/" in f for f in raw_frames):
+            model.add(chain[-1])
+    if len(depth) < 2:
+        return {}
+    root = min(depth, key=lambda p: depth[p])
+    names = {}
+    for frame in depth:
+        pid = frame[len("process ") :].partition(":")[0]
+        names[frame] = "model process" if frame in model else "main process" if frame == root else f"process {pid}"
+    return names
+
+
 def _thread_name(meta: list[str]) -> str | None:
     """py-spy's own thread frame (--threads): 'thread (27): Thread-3 (_run)' -> 'Thread-3 (_run)'."""
     for frame in meta:
@@ -195,8 +242,8 @@ def summarize(
     Groups: with `phases` ({function name: phase label}), a sample belongs to the phase of the outermost of those
     functions on its stack ("other" when none is: imports, start-up, teardown); with `by_thread`, to its thread
     (py-spy's thread frame, from --threads), named "<thread name>: <what it runs>", what it runs being the most common
-    `thread_label` of its samples, so a truncated stack does not make a thread of its own; else everything is one
-    group, "all".
+    `thread_label` of its samples, so a truncated stack does not make a thread of its own, and prefixed with its
+    process (`process_names`) when py-spy sampled several (--subprocesses); else everything is one group, "all".
 
     Per group:
       - by_area: self time by area of code, the area of the innermost frame (see AREAS)
@@ -206,6 +253,7 @@ def summarize(
     groups: dict[str, dict] = defaultdict(lambda: {"samples": 0, "by_area": Counter(), "self": Counter(),
                                                    "inclusive": Counter(), "area_of": {}, "labels": Counter()})  # fmt: skip
     total = 0
+    processes = process_names(samples) if by_thread else {}
     for raw_frames, count in samples:
         total += count
         meta = [f for f in raw_frames if f.startswith("process ") or f.startswith("thread ")]
@@ -215,6 +263,8 @@ def summarize(
         elif by_thread:
             label = thread_label(frames)
             group = _thread_name(meta) or label
+            if processes:
+                group = f"{processes.get(_process_of(meta) or '', 'unknown process')}: {group}"
             groups[group]["labels"][label] += count
         else:
             group = "all"
